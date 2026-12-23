@@ -3,8 +3,10 @@
 
 use crate::paths;
 use crate::{CoreError, CoreResult, SessionEvent, SessionId};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -13,12 +15,27 @@ pub struct SessionSummary {
     pub model: String,
 }
 
-#[allow(async_fn_in_trait)]
+/// Boxed futures (not `async fn`) so the trait is dyn-compatible
+/// for `Arc<dyn SessionStore>` in the agent loop.
 pub trait SessionStore: Send + Sync {
-    async fn create(&self, model: &str) -> CoreResult<SessionId>;
-    async fn append(&self, id: SessionId, event: &SessionEvent) -> CoreResult<()>;
-    async fn load(&self, id: SessionId) -> CoreResult<Vec<SessionEvent>>;
-    async fn list(&self) -> CoreResult<Vec<SessionSummary>>;
+    fn create(
+        &self,
+        model: &str,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>>;
+    fn append(
+        &self,
+        id: SessionId,
+        event: &SessionEvent,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>>;
+    fn load(
+        &self,
+        id: SessionId,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionEvent>>> + Send + '_>>;
+    fn list(&self) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionSummary>>> + Send + '_>>;
+}
+
+fn path_for(root: &Path, id: &SessionId) -> PathBuf {
+    root.join(format!("{id}.jsonl"))
 }
 
 pub struct FileSessionStore {
@@ -31,119 +48,141 @@ impl FileSessionStore {
             root: paths::home().join("sessions"),
         })
     }
-
-    fn path(&self, id: &SessionId) -> PathBuf {
-        self.root.join(format!("{id}.jsonl"))
-    }
 }
 
 impl SessionStore for FileSessionStore {
-    async fn create(&self, model: &str) -> CoreResult<SessionId> {
-        std::fs::create_dir_all(&self.root).map_err(CoreError::Io)?;
-        let id = SessionId::new();
-        let header = SessionEvent::Header {
-            id: id.clone(),
-            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            model: model.to_string(),
-        };
-        write_line(&self.path(&id), &header)?;
-        Ok(id)
-    }
-
-    async fn append(&self, id: SessionId, event: &SessionEvent) -> CoreResult<()> {
-        let path = self.path(&id);
-        let bytes = std::fs::read(&path)
-            .map_err(|_| CoreError::Session(format!("no such session: {id}")))?;
-        // Torn-tail recovery: an unterminated last line that does
-        // not parse is dropped by truncating back to the last
-        // complete line before writing.
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-            let tail = &bytes[start..];
-            if serde_json::from_slice::<SessionEvent>(tail).is_err() {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(CoreError::Io)?;
-                file.set_len(start as u64).map_err(CoreError::Io)?;
-            } else {
-                // Complete JSON but missing newline: terminate it
-                // so the new event starts on its own line.
-                let mut file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .map_err(CoreError::Io)?;
-                file.write_all(b"\n").map_err(CoreError::Io)?;
-                file.sync_all().map_err(CoreError::Io)?;
-            }
-        }
-        write_line(&path, event)
-    }
-
-    async fn load(&self, id: SessionId) -> CoreResult<Vec<SessionEvent>> {
-        let path = self.path(&id);
-        let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => CoreError::Session(format!("no such session: {id}")),
-            _ => CoreError::Io(e),
-        })?;
-        let text = String::from_utf8_lossy(&bytes);
-        let mut events = Vec::new();
-        for chunk in text.split_inclusive('\n') {
-            let terminated = chunk.ends_with('\n');
-            let line = chunk.trim_end_matches('\n');
-            match serde_json::from_str::<SessionEvent>(line) {
-                Ok(event) => events.push(event),
-                Err(e) if !terminated => {
-                    // Torn tail from a crash: ignore the partial line.
-                    let _ = e;
-                }
-                Err(e) => {
-                    return Err(CoreError::Session(format!(
-                        "corrupt session {id} at line {line:?}: {e}"
-                    )));
-                }
-            }
-        }
-        Ok(events)
-    }
-
-    async fn list(&self) -> CoreResult<Vec<SessionSummary>> {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(CoreError::Io(e)),
-        };
-        let mut summaries = Vec::new();
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Ok(first) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Some(SessionEvent::Header {
-                id,
-                created_at,
+    fn create(
+        &self,
+        model: &str,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>> {
+        let root = self.root.clone();
+        let model = model.to_string();
+        Box::pin(async move {
+            std::fs::create_dir_all(&root).map_err(CoreError::Io)?;
+            let id = SessionId::new();
+            let header = SessionEvent::Header {
+                id: id.clone(),
+                created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 model,
-            }) = first
-                .lines()
-                .next()
-                .and_then(|l| serde_json::from_str(l).ok())
-            {
-                summaries.push(SessionSummary {
+            };
+            write_line(&path_for(&root, &id), &header)?;
+            Ok(id)
+        })
+    }
+
+    fn append(
+        &self,
+        id: SessionId,
+        event: &SessionEvent,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>> {
+        let root = self.root.clone();
+        let event = event.clone();
+        Box::pin(async move {
+            let path = path_for(&root, &id);
+            let bytes = std::fs::read(&path)
+                .map_err(|_| CoreError::Session(format!("no such session: {id}")))?;
+            // Torn-tail recovery: an unterminated last line that does
+            // not parse is dropped by truncating back to the last
+            // complete line before writing.
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                let tail = &bytes[start..];
+                if serde_json::from_slice::<SessionEvent>(tail).is_err() {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(CoreError::Io)?;
+                    file.set_len(start as u64).map_err(CoreError::Io)?;
+                } else {
+                    // Complete JSON but missing newline: terminate it
+                    // so the new event starts on its own line.
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .map_err(CoreError::Io)?;
+                    file.write_all(b"\n").map_err(CoreError::Io)?;
+                    file.sync_all().map_err(CoreError::Io)?;
+                }
+            }
+            write_line(&path, &event)
+        })
+    }
+
+    fn load(
+        &self,
+        id: SessionId,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionEvent>>> + Send + '_>> {
+        let root = self.root.clone();
+        Box::pin(async move {
+            let path = path_for(&root, &id);
+            let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    CoreError::Session(format!("no such session: {id}"))
+                }
+                _ => CoreError::Io(e),
+            })?;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut events = Vec::new();
+            for chunk in text.split_inclusive('\n') {
+                let terminated = chunk.ends_with('\n');
+                let line = chunk.trim_end_matches('\n');
+                match serde_json::from_str::<SessionEvent>(line) {
+                    Ok(event) => events.push(event),
+                    Err(e) if !terminated => {
+                        // Torn tail from a crash: ignore the partial line.
+                        let _ = e;
+                    }
+                    Err(e) => {
+                        return Err(CoreError::Session(format!(
+                            "corrupt session {id} at line {line:?}: {e}"
+                        )));
+                    }
+                }
+            }
+            Ok(events)
+        })
+    }
+
+    fn list(&self) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionSummary>>> + Send + '_>> {
+        let root = self.root.clone();
+        Box::pin(async move {
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+            let mut summaries = Vec::new();
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(first) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if let Some(SessionEvent::Header {
                     id,
                     created_at,
                     model,
-                });
+                }) = first
+                    .lines()
+                    .next()
+                    .and_then(|l| serde_json::from_str(l).ok())
+                {
+                    summaries.push(SessionSummary {
+                        id,
+                        created_at,
+                        model,
+                    });
+                }
             }
-        }
-        summaries.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
-        });
-        Ok(summaries)
+            summaries.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+            });
+            Ok(summaries)
+        })
     }
 }
 

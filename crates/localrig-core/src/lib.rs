@@ -4,6 +4,8 @@
 //! loop, MCP and PTY land in issues #8–#15. Keep this crate free of
 //! HTTP and UI dependencies.
 
+#[path = "loop.rs"]
+pub mod agent_loop;
 pub mod config;
 pub mod error;
 pub mod paths;
@@ -13,6 +15,7 @@ pub mod session;
 pub mod tools;
 pub mod types;
 
+pub use agent_loop::{AgentEvent, AgentLoop, EventSink, LoopConfig, LoopOutcome};
 pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConfig};
 pub use error::{CoreError, CoreResult};
 pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
