@@ -139,6 +139,20 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+/// Per-run token presented as the `x-localrig-token` header or, for
+/// browser WebSockets (which cannot set custom headers), as the
+/// `HttpOnly` cookie set by [`bootstrap`].
+fn token_ok(headers: &HeaderMap, token: &str) -> bool {
+    if header_str(headers, "x-localrig-token") == Some(token) {
+        return true;
+    }
+    header_str(headers, "cookie").is_some_and(|cookies| {
+        cookies
+            .split(';')
+            .any(|pair| pair.trim_start().strip_prefix("localrig_token=") == Some(token))
+    })
+}
+
 async fn guard(
     State(state): State<Arc<Guards>>,
     req: axum::http::Request<axum::body::Body>,
@@ -160,9 +174,7 @@ async fn guard(
     );
     let ws_upgrade =
         header_str(headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    if (state_changing || ws_upgrade)
-        && header_str(headers, "x-localrig-token") != Some(state.token.as_str())
-    {
+    if (state_changing || ws_upgrade) && !token_ok(headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
@@ -194,6 +206,27 @@ struct Health {
 
 async fn health() -> Json<Health> {
     Json(Health { ok: true })
+}
+
+/// Hand the per-run token to the same-origin page as an `HttpOnly`
+/// session cookie, so fetch/WebSocket requests authenticate without
+/// the token ever reaching JavaScript (no localStorage, no WS URL).
+/// A `GET`, so the guard exempts it; Host/Origin checks still apply.
+/// A non-browser local process could fetch it too, but it could
+/// already read `~/.localrig/token` — this adds no new exposure.
+async fn bootstrap(
+    axum::extract::Extension(guards): axum::extract::Extension<Arc<Guards>>,
+) -> Response {
+    Response::builder()
+        .header(
+            "set-cookie",
+            format!(
+                "localrig_token={}; Path=/; HttpOnly; SameSite=Strict",
+                guards.token
+            ),
+        )
+        .body(axum::body::Body::from("ok"))
+        .expect("static bootstrap response")
 }
 
 fn serve_asset(path: &str) -> Option<Response> {
@@ -433,18 +466,18 @@ pub fn app<P>(state: Arc<AppState<P>>, token: &str) -> Router
 where
     P: ModelProvider + Clone + 'static,
 {
+    let guards = Arc::new(Guards {
+        token: token.to_string(),
+    });
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/bootstrap", get(bootstrap))
         .route("/api/sessions", post(create_session).get(list_sessions))
         .route("/ws/chat", get(chat_ws))
         .route("/ws/terminal", get(terminal_ws))
         .fallback(fallback)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(Guards {
-                token: token.to_string(),
-            }),
-            guard,
-        ))
+        .layer(axum::extract::Extension(guards.clone()))
+        .layer(middleware::from_fn_with_state(guards, guard))
         .with_state(state)
 }
 
@@ -572,6 +605,56 @@ mod tests {
             .unwrap();
         let denied = app(test_state(), "test-token")
             .oneshot(upgrade)
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_sets_httponly_cookie() {
+        let response = app(test_state(), "test-token")
+            .oneshot(req(Method::GET, "/api/bootstrap", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(
+            cookie,
+            "localrig_token=test-token; Path=/; HttpOnly; SameSite=Strict"
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_token_satisfies_state_changing_requests() {
+        let allowed = app(test_state(), "test-token")
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/health")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", "other=1; localrig_token=test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Guard passes; route is GET-only.
+        assert_eq!(allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let denied = app(test_state(), "test-token")
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/health")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", "localrig_token=wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
