@@ -9,35 +9,6 @@ Single Rust binary, UI served on `127.0.0.1:8787`.
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    subgraph UI["Embedded frontend — Svelte 5 / Preact (baked into binary)"]
-        CHAT["Chat + tool-call cards"]
-        DIFF["Diff viewer"]
-        TERM["xterm.js terminal (lazy-loaded)"]
-    end
-    subgraph SRV["Axum server — 127.0.0.1:8787"]
-        REST["REST endpoints"]
-        WS["WebSocket: streaming, tool events, terminal"]
-        GUARD["Security guard: Host/Origin allowlist + per-run token"]
-    end
-    subgraph CORE["Rust core crate (UI-agnostic, headless-testable)"]
-        LOOP["Agent loop"]
-        TOOLS["Tool registry + permission gate"]
-        MCP["MCP client"]
-        PTY["PTY (portable-pty)"]
-    end
-    MODELS["Local models: Ollama / llama.cpp / vLLM"]
-
-    UI <-->|HTTP + WebSocket| GUARD
-    GUARD --> REST
-    GUARD --> WS
-    REST --> CORE
-    WS --> CORE
-    CORE -->|HTTP streaming| MODELS
-    PTY -.->|bytes via WS| TERM
-```
-
 - **Rust core** — agent loop, tools with permission gating, MCP client,
   model adapters, PTY. Testable without a UI.
 - **Axum server** — serves the embedded frontend, REST, and WebSocket.
