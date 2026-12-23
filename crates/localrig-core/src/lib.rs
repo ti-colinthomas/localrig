@@ -8,6 +8,7 @@
 pub mod agent_loop;
 pub mod config;
 pub mod error;
+pub mod mcp;
 pub mod paths;
 pub mod permissions;
 pub mod provider;
@@ -18,6 +19,10 @@ pub mod types;
 pub use agent_loop::{AgentEvent, AgentLoop, EventSink, LoopConfig, LoopOutcome};
 pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConfig};
 pub use error::{CoreError, CoreResult};
+pub use mcp::{
+    connect as connect_mcp, McpClient, McpHttpClient, McpStdioClient, McpTool, McpToolAdapter,
+    McpTransport,
+};
 pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
 pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
 pub use session::{FileSessionStore, SessionStore, SessionSummary};
