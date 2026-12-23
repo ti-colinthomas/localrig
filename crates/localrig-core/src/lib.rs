@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod paths;
 pub mod permissions;
 pub mod provider;
+pub mod pty;
 pub mod session;
 pub mod tools;
 pub mod types;
@@ -25,6 +26,7 @@ pub use mcp::{
 };
 pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
 pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
+pub use pty::PtySession;
 pub use session::{FileSessionStore, SessionStore, SessionSummary};
 pub use tools::{PermissionClass, Tool, ToolContext, ToolRegistry};
 pub use types::{Message, Role, SessionEvent, SessionId, StreamEvent, ToolCall, ToolOutput, Usage};

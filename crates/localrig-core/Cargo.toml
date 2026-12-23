@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+portable-pty.workspace = true
 dirs.workspace = true
 glob.workspace = true
 futures-core.workspace = true
