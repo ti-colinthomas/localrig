@@ -41,6 +41,7 @@ pub trait ModelProvider: Send + Sync {
 }
 
 /// OpenAI-compatible provider for Ollama, llama.cpp, vLLM, etc.
+#[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
     base_url: String,
     api_key: Option<String>,

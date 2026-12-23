@@ -1,5 +1,6 @@
 //! Error model for `localrig-core`. See issue #8.
 
+use serde::Serialize;
 use thiserror::Error;
 
 /// Everything that can fail inside the core, tagged by subsystem so
@@ -28,6 +29,15 @@ pub enum CoreError {
 
 /// Result alias for core operations.
 pub type CoreResult<T> = Result<T, CoreError>;
+
+impl Serialize for CoreError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
 
 #[cfg(test)]
 mod tests {

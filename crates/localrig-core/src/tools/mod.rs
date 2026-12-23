@@ -53,7 +53,7 @@ pub trait Tool: Send + Sync {
 }
 
 /// Name → tool lookup, plus provider-facing specs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
 }

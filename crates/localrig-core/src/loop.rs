@@ -10,13 +10,15 @@ use crate::{
     ToolCall, ToolOutput, ToolRegistry, Usage,
 };
 use futures_util::StreamExt;
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentEvent {
     TextDelta(String),
     ToolCallStarted(ToolCall),

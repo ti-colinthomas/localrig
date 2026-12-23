@@ -3,12 +3,13 @@
 
 use crate::paths;
 use crate::{CoreError, CoreResult, SessionEvent, SessionId};
+use serde::Serialize;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
     pub id: SessionId,
     pub created_at: String,

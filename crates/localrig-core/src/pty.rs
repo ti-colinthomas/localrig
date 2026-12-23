@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 pub struct PtySession {
     writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty>,
+    master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     rx: UnboundedReceiver<Vec<u8>>,
     _reader_thread: JoinHandle<()>,

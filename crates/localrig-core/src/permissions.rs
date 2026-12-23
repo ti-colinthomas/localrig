@@ -4,6 +4,7 @@
 
 use crate::config::PermissionConfig;
 use crate::{CoreResult, SessionId, ToolCall};
+use serde::Serialize;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -44,7 +45,7 @@ impl PermissionGate {
 }
 
 /// One approval prompt for a gated tool call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
     pub session_id: SessionId,
