@@ -50,8 +50,15 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+        // Contract: origin only. Tolerate a trailing slash and one
+        // trailing `/v1` so configs written against the old default
+        // (`http://host:port/v1`) don't hit `/v1/v1/chat/completions`.
+        let mut base_url = base_url.into().trim_end_matches('/').to_string();
+        if let Some(stripped) = base_url.strip_suffix("/v1") {
+            base_url = stripped.to_string();
+        }
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             api_key,
             client: reqwest::Client::new(),
         }
@@ -531,6 +538,26 @@ mod tests {
                 StreamEvent::TextDelta(" world".to_string()),
                 StreamEvent::Done,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_suffixed_base_url_does_not_double_the_prefix() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        // The pre-fix config default, with a trailing slash for good measure.
+        let provider = OpenAiCompatibleProvider::new(format!("{}/v1/", server.uri()), None);
+        let events = collect(&provider, req("m")).await;
+        assert_eq!(
+            events,
+            vec![StreamEvent::TextDelta("ok".to_string()), StreamEvent::Done]
         );
     }
 

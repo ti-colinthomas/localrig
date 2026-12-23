@@ -30,8 +30,9 @@ pub struct ModelConfig {
     pub api_key: Option<String>,
 }
 
+/// Origin only: the provider appends `/v1/chat/completions` itself.
 fn default_base_url() -> String {
-    "http://127.0.0.1:11434/v1".to_string()
+    "http://127.0.0.1:11434".to_string()
 }
 
 impl Default for ModelConfig {
@@ -111,7 +112,7 @@ mod tests {
     fn missing_file_gives_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let config = with_home(&dir, Config::load).unwrap();
-        assert_eq!(config.models.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(config.models.base_url, "http://127.0.0.1:11434");
         assert_eq!(config.models.api_key, None);
         assert!(config.permissions.allow.is_empty());
         assert!(config.permissions.deny.is_empty());
