@@ -234,7 +234,7 @@ impl Tool for Grep {
             };
             let mut hits: Vec<String> = Vec::new();
             let entries = if root.is_file() {
-                vec![root]
+                vec![root.clone()]
             } else {
                 walkdir::WalkDir::new(&root)
                     .into_iter()
@@ -246,8 +246,11 @@ impl Tool for Grep {
             };
             for path in entries {
                 if let Some(filter) = &glob_filter {
+                    // `root` is canonicalized by resolve_in_workspace;
+                    // walkdir yields paths under it (macOS /private).
                     let rel = path
-                        .strip_prefix(&ctx.workspace_root)
+                        .strip_prefix(&root)
+                        .or_else(|_| path.strip_prefix(&ctx.workspace_root))
                         .unwrap_or(&path)
                         .to_string_lossy();
                     if !filter.matches(rel.as_ref()) {
@@ -268,7 +271,8 @@ impl Tool for Grep {
                 }
                 let text = String::from_utf8_lossy(&bytes);
                 let rel = path
-                    .strip_prefix(&ctx.workspace_root)
+                    .strip_prefix(&root)
+                    .or_else(|_| path.strip_prefix(&ctx.workspace_root))
                     .unwrap_or(&path)
                     .display()
                     .to_string();
