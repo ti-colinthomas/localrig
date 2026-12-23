@@ -1,0 +1,237 @@
+//! Core domain types. No I/O, no HTTP, no UI types.
+//!
+//! Serializes to the JSON shapes the model providers and the JSONL
+//! session store exchange; see issue #8.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Who produced a [`Message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// One conversation turn. `tool_calls` holds the calls an assistant
+/// message requested; `tool_call_id`/`name` identify the tool that
+/// produced a `Tool` message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A single tool invocation requested by the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Result of executing a [`ToolCall`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+/// Token counts reported by a provider for one completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Incremental event from a streaming model provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamEvent {
+    TextDelta(String),
+    ToolCall(ToolCall),
+    Usage(Usage),
+    Done,
+}
+
+/// Stable identifier for a session. The inner value is a UUIDv4 in
+/// simple (32-hex, no hyphens) form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(String);
+
+impl SessionId {
+    /// Mint a fresh, unique session id.
+    pub fn new() -> Self {
+        SessionId(Uuid::new_v4().simple().to_string())
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One line of a session's JSONL record (written by issue #12).
+/// `created_at` is an RFC 3339 UTC timestamp string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEvent {
+    Header {
+        id: SessionId,
+        created_at: String,
+        model: String,
+    },
+    Message(Message),
+    ToolCall(ToolCall),
+    ToolResult {
+        call_id: String,
+        output: ToolOutput,
+    },
+    Usage(Usage),
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T>(value: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).unwrap();
+        let back: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(&back, value, "round-trip failed for {json}");
+    }
+
+    fn sample_call() -> ToolCall {
+        ToolCall {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({"path": "src/main.rs"}),
+        }
+    }
+
+    fn sample_message() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: "reading the file".to_string(),
+            tool_calls: vec![sample_call()],
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn role_round_trips_all_variants() {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
+            round_trip(&role);
+        }
+        assert_eq!(serde_json::to_string(&Role::User).unwrap(), "\"user\"");
+    }
+
+    #[test]
+    fn message_round_trips_full_and_minimal() {
+        round_trip(&sample_message());
+        round_trip(&Message {
+            role: Role::User,
+            content: "hi".to_string(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        });
+        // Optional fields may be omitted on the wire.
+        let minimal: Message = serde_json::from_str(r#"{"role":"user","content":"hi"}"#).unwrap();
+        assert_eq!(minimal.tool_calls, Vec::<ToolCall>::new());
+        assert_eq!(minimal.tool_call_id, None);
+        assert_eq!(minimal.name, None);
+    }
+
+    #[test]
+    fn tool_call_and_output_round_trip() {
+        round_trip(&sample_call());
+        round_trip(&ToolOutput {
+            content: "ok".to_string(),
+            is_error: false,
+        });
+        round_trip(&ToolOutput {
+            content: "boom".to_string(),
+            is_error: true,
+        });
+    }
+
+    #[test]
+    fn usage_round_trips() {
+        round_trip(&Usage {
+            prompt_tokens: 11,
+            completion_tokens: 7,
+        });
+    }
+
+    #[test]
+    fn stream_event_round_trips_all_variants() {
+        round_trip(&StreamEvent::TextDelta("hello".to_string()));
+        round_trip(&StreamEvent::ToolCall(sample_call()));
+        round_trip(&StreamEvent::Usage(Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+        }));
+        round_trip(&StreamEvent::Done);
+    }
+
+    #[test]
+    fn session_id_new_is_unique_32_hex() {
+        let a = SessionId::new();
+        let b = SessionId::new();
+        assert_ne!(a, b);
+        assert_eq!(a.to_string().len(), 32);
+        assert!(
+            a.to_string().chars().all(|c| c.is_ascii_hexdigit()),
+            "not hex: {a}"
+        );
+        round_trip(&a);
+    }
+
+    #[test]
+    fn session_event_round_trips_all_variants() {
+        round_trip(&SessionEvent::Header {
+            id: SessionId::new(),
+            created_at: "2026-12-23T15:00:00Z".to_string(),
+            model: "llama3.1:8b".to_string(),
+        });
+        round_trip(&SessionEvent::Message(sample_message()));
+        round_trip(&SessionEvent::ToolCall(sample_call()));
+        round_trip(&SessionEvent::ToolResult {
+            call_id: "call-1".to_string(),
+            output: ToolOutput {
+                content: "file contents".to_string(),
+                is_error: false,
+            },
+        });
+        round_trip(&SessionEvent::Usage(Usage {
+            prompt_tokens: 3,
+            completion_tokens: 4,
+        }));
+        round_trip(&SessionEvent::Error {
+            message: "provider timeout".to_string(),
+        });
+    }
+}
