@@ -9,6 +9,7 @@ pub mod error;
 pub mod paths;
 pub mod permissions;
 pub mod provider;
+pub mod session;
 pub mod tools;
 pub mod types;
 
@@ -16,6 +17,7 @@ pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConf
 pub use error::{CoreError, CoreResult};
 pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
 pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
+pub use session::{FileSessionStore, SessionStore, SessionSummary};
 pub use tools::{PermissionClass, Tool, ToolContext, ToolRegistry};
 pub use types::{Message, Role, SessionEvent, SessionId, StreamEvent, ToolCall, ToolOutput, Usage};
 
