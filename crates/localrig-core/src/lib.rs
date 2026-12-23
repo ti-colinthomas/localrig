@@ -5,9 +5,11 @@
 //! HTTP and UI dependencies.
 
 pub mod error;
+pub mod provider;
 pub mod types;
 
 pub use error::{CoreError, CoreResult};
+pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
 pub use types::{Message, Role, SessionEvent, SessionId, StreamEvent, ToolCall, ToolOutput, Usage};
 
 /// Crate version, mirrored from the workspace manifest.
