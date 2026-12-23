@@ -4,12 +4,17 @@
 //! loop, MCP and PTY land in issues #8–#15. Keep this crate free of
 //! HTTP and UI dependencies.
 
+pub mod config;
 pub mod error;
+pub mod paths;
+pub mod permissions;
 pub mod provider;
 pub mod tools;
 pub mod types;
 
+pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConfig};
 pub use error::{CoreError, CoreResult};
+pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
 pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
 pub use tools::{PermissionClass, Tool, ToolContext, ToolRegistry};
 pub use types::{Message, Role, SessionEvent, SessionId, StreamEvent, ToolCall, ToolOutput, Usage};
