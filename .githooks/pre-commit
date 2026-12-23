@@ -1,0 +1,23 @@
+#!/bin/sh
+# Pre-commit gate: the full suite CI runs nightly, run locally on every
+# commit. Install with: git config core.hooksPath .githooks
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+# Frontend first: `npm run build` produces frontend/dist, which
+# rust-embed bakes into the server at compile time.
+if [ -d frontend/node_modules ]; then
+    echo "pre-commit: frontend check + build"
+    (cd frontend && npm run check && npm run build)
+else
+    echo "pre-commit: skipping frontend (frontend/node_modules missing; run 'npm ci' in frontend/)"
+fi
+
+echo "pre-commit: cargo fmt --check"
+cargo fmt --check
+
+echo "pre-commit: cargo clippy"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "pre-commit: cargo test --workspace"
+cargo test --workspace
