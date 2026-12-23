@@ -242,7 +242,9 @@ async fn terminal_echoes_command_output() {
             .expect("timed out waiting for terminal output");
         if let Some(Ok(Message::Binary(bytes))) = frame {
             accumulated.extend_from_slice(&bytes);
-            if String::from_utf8_lossy(&accumulated).contains("\r\nhi\r\n") {
+            // `\r\nhi\r\n` is bash-specific: dash prints its prompt
+            // between the echoed command and the output.
+            if String::from_utf8_lossy(&accumulated).contains("hi\r\n") {
                 return;
             }
         }
