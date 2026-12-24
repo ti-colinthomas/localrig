@@ -110,6 +110,8 @@ pub async fn build_tools(config: &Config) -> ToolRegistry {
 /// Production state from a loaded [`Config`].
 pub async fn build_state(config: Config) -> AppState<OpenAiCompatibleProvider> {
     let model = std::env::var("LOCALRIG_MODEL").unwrap_or_else(|_| "local".to_string());
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let system_prompt = config.resolve_system_prompt(&workspace_root);
     AppState {
         store: Arc::new(FileSessionStore::new().expect("session store under ~/.localrig/sessions")),
         tools: build_tools(&config).await,

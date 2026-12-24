@@ -30,7 +30,7 @@ pub use permissions::{ApprovalRequest, Approver, GateDecision, PermissionGate};
 pub use provider::{ChatRequest, ModelProvider, OpenAiCompatibleProvider, ToolSpec};
 pub use pty::PtySession;
 pub use session::{FileSessionStore, SessionStore, SessionSummary};
-pub use tools::{PermissionClass, Tool, ToolContext, ToolRegistry};
+pub use tools::{PermissionClass, Tool, ToolCaps, ToolContext, ToolRegistry};
 pub use types::{Message, Role, SessionEvent, SessionId, StreamEvent, ToolCall, ToolOutput, Usage};
 
 /// Crate version, mirrored from the workspace manifest.

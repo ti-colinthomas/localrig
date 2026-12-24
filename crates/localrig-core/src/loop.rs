@@ -374,7 +374,7 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         self.record_required(&session_id, &SessionEvent::ToolCall(call.clone()))
             .await?;
         let output = match self.gate.decide(&call.name) {
-            GateDecision::Allow => self.run_tool(call, cancel).await,
+            GateDecision::Allow => self.run_tool(session_id.clone(), call, cancel).await,
             GateDecision::Deny => self.deny(call, sink),
             GateDecision::Ask => {
                 let request = ApprovalRequest {
@@ -396,7 +396,9 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                         }
                     }
                     result = self.approver.approve(request) => match result {
-                        Ok(true) => self.run_tool(call, cancel).await,
+                        Ok(true) => self
+                            .run_tool(session_id.clone(), call, cancel)
+                            .await,
                         Ok(false) => self.deny(call, sink),
                         Err(e) => {
                             sink.on_event(AgentEvent::ToolCallDenied(call.clone()));
@@ -429,7 +431,12 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         }
     }
 
-    async fn run_tool(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolOutput {
+    async fn run_tool(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
         let Some(tool) = self.tools.get(&call.name) else {
             return ToolOutput {
                 content: serde_json::json!({ "error": format!("unknown tool: {}", call.name) })
@@ -437,10 +444,8 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                 is_error: true,
             };
         };
-        let ctx = ToolContext {
-            workspace_root: self.config.workspace_root.clone(),
-            timeout: self.config.tool_timeout,
-        };
+        let ctx = ToolContext::new(self.config.workspace_root.clone())
+            .with_spill(session_id, self.config.spill_dir.clone());
         // Cancel mid-tool: dropping the future cancels the call
         // (and, via `kill_on_drop`, kills a `run_command` child).
         // The result is recorded by the caller, keeping resume

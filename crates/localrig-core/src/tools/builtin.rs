@@ -1,15 +1,12 @@
 //! Built-in tools: file read/write/edit, grep, glob, shell command.
 //! All paths go through [`super::resolve_in_workspace`].
 
-use super::{resolve_in_workspace, PermissionClass, Tool, ToolContext};
-use crate::{CoreError, CoreResult, ToolOutput};
+use super::{resolve_in_workspace, resolve_under, PermissionClass, Tool, ToolContext};
+use crate::{CoreError, CoreResult, SessionId, ToolOutput};
 use serde_json::{json, Value};
 use std::future::Future;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-
-/// Cap on text a single `read_file` call returns to the model.
-const MAX_READ_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Truncate `text` to `max` bytes on a char boundary, marking the cut.
 fn truncate_output(text: String, max: usize) -> String {
@@ -23,6 +20,132 @@ fn truncate_output(text: String, max: usize) -> String {
     let mut out = text[..end].to_string();
     out.push_str("\n[output truncated]");
     out
+}
+
+/// Global disk guard across all spill dirs (issue #36). Evicts
+/// oldest sessions' spill first, never the active session.
+const SPILL_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+fn floor_char_boundary(text: &str, mut end: usize) -> usize {
+    end = end.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Write `text` to `<spill_dir>/<session>/<n>.txt` and return the
+/// path, or `None` when spill is not configured for this context.
+fn spill_full_output(ctx: &ToolContext, text: &str) -> Option<PathBuf> {
+    let (session_id, spill_dir) = (ctx.session_id.as_ref()?, ctx.spill_dir.as_ref()?);
+    let dir = spill_dir.join(session_id.to_string());
+    std::fs::create_dir_all(&dir).ok()?;
+    let next = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".txt"))
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .max()
+        .map_or(1, |n| n + 1);
+    let path = dir.join(format!("{next}.txt"));
+    std::fs::write(&path, text).ok()?;
+    enforce_spill_budget(spill_dir, Some(session_id), SPILL_BUDGET_BYTES);
+    Some(path)
+}
+
+/// Evict oldest session spill dirs while total spill exceeds
+/// `SPILL_BUDGET_BYTES`, never evicting `active`. Best effort.
+fn enforce_spill_budget(spill_dir: &Path, active: Option<&SessionId>, budget: u64) {
+    let Ok(entries) = std::fs::read_dir(spill_dir) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|p| {
+            let size = std::fs::read_dir(&p)
+                .ok()?
+                .filter_map(Result::ok)
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            Some((
+                std::fs::metadata(&p).and_then(|m| m.modified()).ok()?,
+                p,
+                size,
+            ))
+        })
+        .collect();
+    dirs.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = dirs.iter().map(|(_, _, size)| *size).sum();
+    for (_, path, size) in &dirs {
+        if total <= budget {
+            break;
+        }
+        if active.is_some_and(|id| {
+            path.file_name()
+                .is_some_and(|n| n == id.to_string().as_str())
+        }) {
+            continue;
+        }
+        if std::fs::remove_dir_all(path).is_ok() {
+            total = total.saturating_sub(*size);
+        }
+    }
+}
+
+/// Cap `text` at `max` bytes for the model. Over-cap output with
+/// spill configured returns a head/tail preview plus a marker
+/// naming the spill path (readable via `read_file`); without
+/// spill it falls back to plain truncation.
+fn cap_output(ctx: &ToolContext, text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let Some(path) = spill_full_output(ctx, &text) else {
+        return truncate_output(text, max);
+    };
+    let head_end = floor_char_boundary(&text, max * 2 / 3);
+    let tail_start = text.len() - floor_char_boundary(&text, max / 3);
+    format!(
+        "{}\n[output truncated: {} bytes total; full output saved to {} (use read_file on that path for the rest)]\n{}",
+        &text[..head_end],
+        text.len(),
+        path.display(),
+        &text[tail_start..]
+    )
+}
+
+/// `read_file` path resolution: workspace first, then (only when
+/// spill is configured) a `.txt` directly under
+/// `<spill_dir>/<session_id>/`.
+fn resolve_read_path(ctx: &ToolContext, raw: &str) -> CoreResult<PathBuf> {
+    match resolve_in_workspace(ctx, raw) {
+        Ok(path) => Ok(path),
+        Err(e) => {
+            let Some(spill_dir) = &ctx.spill_dir else {
+                return Err(e);
+            };
+            if !Path::new(raw).is_absolute() {
+                return Err(e);
+            }
+            let path = resolve_under(spill_dir, raw)?;
+            let escape = || CoreError::Tool("path escapes workspace root".to_string());
+            let Ok(canon_root) = spill_dir.canonicalize() else {
+                return Err(escape());
+            };
+            let parent = path.parent().and_then(Path::parent).ok_or_else(escape)?;
+            if parent != canon_root || path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                return Err(escape());
+            }
+            Ok(path)
+        }
+    }
 }
 
 // --- argument helpers ---
@@ -147,7 +270,7 @@ impl Tool for ReadFile {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = CoreResult<ToolOutput>> + Send + 'a>> {
         Box::pin(async move {
-            let path = resolve_in_workspace(ctx, required_str(&args, "path")?)?;
+            let path = resolve_read_path(ctx, required_str(&args, "path")?)?;
             if !path.is_file() {
                 return Err(CoreError::Tool(format!("not a file: {}", path.display())));
             }
@@ -161,9 +284,10 @@ impl Tool for ReadFile {
             if let Some(limit) = limit {
                 lines = Box::new(lines.take(limit as usize));
             }
-            Ok(output(truncate_output(
+            Ok(output(cap_output(
+                ctx,
                 lines.collect::<Vec<_>>().join("\n"),
-                MAX_READ_OUTPUT_BYTES,
+                ctx.caps.read,
             )))
         })
     }
@@ -380,8 +504,6 @@ impl Tool for Patch {
 // --- grep ---
 
 const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
-/// Cap on total `grep` output; scanning stops once exceeded.
-const MAX_GREP_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Grep;
@@ -486,16 +608,13 @@ impl Tool for Grep {
                         let hit = format!("{rel}:{}: {line}", i + 1);
                         hit_bytes += hit.len() + 1;
                         hits.push(hit);
-                        if hit_bytes > MAX_GREP_OUTPUT_BYTES {
+                        if hit_bytes > ctx.caps.grep {
                             break 'search;
                         }
                     }
                 }
             }
-            Ok(output(truncate_output(
-                hits.join("\n"),
-                MAX_GREP_OUTPUT_BYTES,
-            )))
+            Ok(output(cap_output(ctx, hits.join("\n"), ctx.caps.grep)))
         })
     }
 }
@@ -571,7 +690,7 @@ impl Tool for GlobSearch {
                 }
             }
             found.sort();
-            Ok(output(found.join("\n")))
+            Ok(output(cap_output(ctx, found.join("\n"), ctx.caps.glob)))
         })
     }
 }
@@ -586,7 +705,7 @@ impl Tool for RunCommand {
         "run_command"
     }
     fn description(&self) -> &str {
-        "Run `command` with `args` (no shell) in `cwd` (default \".\"). Captures stdout and stderr; is_error when the exit status is non-zero."
+        "Run `command` with `args` (no shell) in `cwd` (default \".\"). Captures stdout and stderr; is_error when the exit status is non-zero. Output is capped and spilled to a file the marker names, readable with `read_file`."
     }
     fn permission(&self) -> PermissionClass {
         PermissionClass::Mutating
@@ -651,7 +770,7 @@ impl Tool for RunCommand {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             Ok(ToolOutput {
-                content: text,
+                content: cap_output(ctx, text, ctx.caps.run_command),
                 is_error: !output.status.success(),
             })
         })
@@ -906,6 +1025,139 @@ mod tests {
             .await
             .unwrap();
         assert!(out.is_error);
+    }
+
+    fn spill_ctx(dir: &tempfile::TempDir, spill: &tempfile::TempDir) -> ToolContext {
+        ToolContext::new(dir.path().to_path_buf())
+            .with_spill(SessionId::new(), Some(spill.path().join("spill")))
+    }
+
+    #[tokio::test]
+    async fn run_command_spills_over_cap_and_read_file_retrieves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let mut context = spill_ctx(&dir, &spill);
+        context.caps.run_command = 48;
+        let out = RunCommand
+            .call(
+                json!({"command": "sh", "args": ["-c", "for i in $(seq -w 1 50); do echo line-$i; done"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("full output saved to"),
+            "got: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("line-01"),
+            "head missing: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("line-50"),
+            "tail missing: {}",
+            out.content
+        );
+        // Extract the spill path from the marker and read it back.
+        let spill_path = out
+            .content
+            .split("full output saved to ")
+            .nth(1)
+            .unwrap()
+            .split(" (use read_file")
+            .next()
+            .unwrap()
+            .trim();
+        let full = std::fs::read_to_string(spill_path).unwrap();
+        assert!(full.contains("line-50"));
+        assert_eq!(full.lines().count(), 50);
+        // read_file on the spill path (absolute, outside workspace)
+        // retrieves it once the read cap allows.
+        let mut reader = context.clone();
+        reader.caps.read = 4096;
+        let back = ReadFile
+            .call(json!({"path": spill_path}), &reader)
+            .await
+            .unwrap();
+        assert_eq!(back.content, full.trim_end());
+        // A non-spill absolute path is still rejected.
+        assert!(ReadFile
+            .call(json!({"path": "/etc/hostname"}), &reader)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_file_spills_and_plain_truncation_without_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        write(&dir, "big.txt", &"0123456789".repeat(20));
+        let mut context = spill_ctx(&dir, &spill);
+        context.caps.read = 32;
+        let out = ReadFile
+            .call(json!({"path": "big.txt"}), &context)
+            .await
+            .unwrap();
+        assert!(out.content.contains("full output saved to"));
+        let spill_path = out
+            .content
+            .split("full output saved to ")
+            .nth(1)
+            .unwrap()
+            .split(" (use read_file")
+            .next()
+            .unwrap()
+            .trim();
+        assert_eq!(
+            std::fs::read_to_string(spill_path).unwrap(),
+            "0123456789".repeat(20)
+        );
+        // Without a session, caps still truncate (no spill).
+        let mut plain = ctx(&dir);
+        plain.caps.read = 16;
+        let out = ReadFile
+            .call(json!({"path": "big.txt"}), &plain)
+            .await
+            .unwrap();
+        assert!(out.content.ends_with("[output truncated]"));
+        assert!(!out.content.contains("full output saved"));
+    }
+
+    #[tokio::test]
+    async fn glob_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            write(&dir, &format!("file-{i:02}.rs"), "");
+        }
+        let mut context = ctx(&dir);
+        context.caps.glob = 10;
+        let out = GlobSearch
+            .call(json!({"pattern": "*.rs"}), &context)
+            .await
+            .unwrap();
+        assert!(out.content.contains("[output truncated]"));
+    }
+
+    #[test]
+    fn spill_budget_evicts_oldest_not_active() {
+        let spill = tempfile::tempdir().unwrap();
+        let base = spill.path().join("spill");
+        let old_id = SessionId::new();
+        let active_id = SessionId::new();
+        std::fs::create_dir_all(base.join(old_id.to_string())).unwrap();
+        std::fs::write(base.join(old_id.to_string()).join("1.txt"), "x".repeat(100)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(base.join(active_id.to_string())).unwrap();
+        std::fs::write(
+            base.join(active_id.to_string()).join("1.txt"),
+            "y".repeat(100),
+        )
+        .unwrap();
+        enforce_spill_budget(&base, Some(&active_id), 50);
+        assert!(!base.join(old_id.to_string()).exists());
+        assert!(base.join(active_id.to_string()).exists());
     }
 
     #[tokio::test]

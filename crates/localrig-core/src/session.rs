@@ -231,11 +231,16 @@ impl SessionStore for FileSessionStore {
     fn delete(&self, id: SessionId) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>> {
         let path = path_for(&self.root, &id);
         Box::pin(async move {
-            match std::fs::remove_file(&path) {
+            let result = match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(CoreError::Io(e)),
-            }
+            };
+            // Spill files live until session delete (issue #36).
+            // Best effort: a spill cleanup failure must not
+            // resurrect or mask the session delete.
+            let _ = std::fs::remove_dir_all(paths::home().join("spill").join(id.to_string()));
+            result
         })
     }
 }
@@ -378,6 +383,21 @@ mod tests {
             store.delete(id.clone()).await.unwrap();
             store.delete(id).await.unwrap(); // idempotent
             assert!(store.list().await.unwrap().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn delete_removes_spill_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        with_home(&dir, async || {
+            let store = FileSessionStore::new().unwrap();
+            let id = store.create("m").await.unwrap();
+            std::fs::create_dir_all(spill.join(id.to_string())).unwrap();
+            std::fs::write(spill.join(id.to_string()).join("1.txt"), "full output").unwrap();
+            store.delete(id.clone()).await.unwrap();
+            assert!(!spill.join(id.to_string()).exists());
         })
         .await;
     }
