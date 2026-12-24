@@ -79,20 +79,39 @@ impl ModelProvider for OpenAiCompatibleProvider {
            + Send {
         async move {
             let url = format!("{}/v1/chat/completions", self.base_url);
-            let mut request = self.client.post(url).json(&request_body(&req));
-            if let Some(key) = &self.api_key {
-                request = request.bearer_auth(key);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|e| CoreError::Provider(e.to_string()))?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.bytes().await.unwrap_or_default();
+            // Some servers reject `stream_options` outright. On a
+            // 400 naming it, resend once without it (issue #38);
+            // any other error is surfaced unchanged.
+            let mut response = None;
+            for include_stream_options in [true, false] {
+                let mut request = self
+                    .client
+                    .post(&url)
+                    .json(&request_body(&req, include_stream_options));
+                if let Some(key) = &self.api_key {
+                    request = request.bearer_auth(key);
+                }
+                let sent = request
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::Provider(e.to_string()))?;
+                if sent.status().is_success() {
+                    response = Some(sent);
+                    break;
+                }
+                let status = sent.status();
+                let body = sent.bytes().await.unwrap_or_default();
                 let preview = String::from_utf8_lossy(&body[..body.len().min(200)]);
+                if include_stream_options
+                    && status == reqwest::StatusCode::BAD_REQUEST
+                    && preview.to_lowercase().contains("stream_options")
+                {
+                    continue;
+                }
                 return Err(CoreError::Provider(format!("HTTP {status}: {preview}")));
             }
+            let response = response
+                .ok_or_else(|| CoreError::Provider("provider request failed".to_string()))?;
             let state = SseState {
                 response: Some(response),
                 buf: Vec::new(),
@@ -108,13 +127,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
 }
 
 /// Convert a core [`ChatRequest`] to OpenAI wire JSON.
-fn request_body(req: &ChatRequest) -> serde_json::Value {
+fn request_body(req: &ChatRequest, include_stream_options: bool) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": req.model,
         "messages": req.messages.iter().map(message_wire).collect::<Vec<_>>(),
         "stream": true,
-        "stream_options": { "include_usage": true },
     });
+    if include_stream_options {
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
     if !req.tools.is_empty() {
         body["tools"] = serde_json::Value::Array(
             req.tools
@@ -194,14 +215,139 @@ struct ToolCallBuilder {
 
 impl ToolCallBuilder {
     fn build(self) -> ToolCall {
-        let arguments = serde_json::from_str(&self.arguments)
-            .unwrap_or(serde_json::Value::String(self.arguments));
+        let arguments = parse_arguments(&self.arguments);
         ToolCall {
             id: self.id,
             name: self.name,
             arguments,
         }
     }
+}
+
+/// Parse accumulated tool-call `arguments`, repairing the two
+/// malformations local models commonly emit: trailing commas and
+/// unquoted keys. Unrepairable input degrades to a raw string
+/// rather than dropping the call.
+fn parse_arguments(raw: &str) -> serde_json::Value {
+    if raw.trim().is_empty() {
+        return serde_json::Value::Object(Default::default());
+    }
+    if let Ok(value) = serde_json::from_str(raw) {
+        return value;
+    }
+    let repaired = repair_json(raw);
+    if let Ok(value) = serde_json::from_str(&repaired) {
+        return value;
+    }
+    let closed = close_unterminated(&repaired);
+    if let Ok(value) = serde_json::from_str(&closed) {
+        return value;
+    }
+    // Closing may have exposed a trailing comma the first pass
+    // could not see (comma at end of the truncated input).
+    if let Ok(value) = serde_json::from_str(&strip_trailing_commas(&closed)) {
+        return value;
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+/// Append the closers a truncated document is missing: a closing
+/// quote for an open string, then `}`/`]` for open braces/brackets
+/// (innermost first). No-op for already-balanced input.
+fn close_unterminated(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in text.as_bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        out.push('"');
+    }
+    for closer in stack.iter().rev() {
+        out.push(*closer as char);
+    }
+    out
+}
+
+fn repair_json(raw: &str) -> String {
+    let cleaned = strip_trailing_commas(raw);
+    // Quote bare keys: `{` or `,` followed by an identifier then `:`.
+    regex::Regex::new(r"(?m)(^|[{,]\s*)([A-Za-z_$][A-Za-z0-9_$-]*)\s*:")
+        .expect("static regex")
+        .replace_all(&cleaned, |caps: &regex::Captures| {
+            format!("{}\"{}\":", &caps[1], &caps[2])
+        })
+        .into_owned()
+}
+
+/// Drop commas immediately before `}` or `]`, outside strings.
+/// Byte-wise: only `"`/`\`/` ,`/`}`/`]` are special, everything
+/// else (including UTF-8 continuation bytes) passes through.
+fn strip_trailing_commas(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                out.push(b);
+                i += 1;
+            }
+            b',' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b']') {
+                    i += 1; // skip the comma
+                } else {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
 struct SseState {
@@ -232,6 +378,8 @@ struct Choice {
 struct Delta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<ToolDelta>>,
 }
@@ -359,6 +507,13 @@ fn handle_delta(delta: Delta, state: &mut SseState) {
     // servers emit narration with the first call chunk). Emit the
     // text first, then fold the fragments into the builders — never
     // discard one because the other is present.
+    if let Some(reasoning) = &delta.reasoning_content {
+        if !reasoning.is_empty() {
+            state
+                .pending
+                .push_back(Ok(StreamEvent::ReasoningDelta(reasoning.clone())));
+        }
+    }
     match delta.tool_calls.filter(|d| !d.is_empty()) {
         Some(deltas) => {
             if let Some(content) = delta.content {
@@ -468,6 +623,110 @@ mod tests {
     }
 
     #[test]
+    fn parse_arguments_repairs_trailing_commas_and_bare_keys() {
+        assert_eq!(
+            parse_arguments(r#"{"path": "a.rs",}"#),
+            json!({"path": "a.rs"})
+        );
+        assert_eq!(
+            parse_arguments(r#"{path: "a.rs", recursive: true}"#),
+            json!({"path": "a.rs", "recursive": true})
+        );
+        assert_eq!(
+            parse_arguments(r#"{"items": [1, 2,],}"#),
+            json!({"items": [1, 2]})
+        );
+        assert_eq!(parse_arguments(""), json!({}));
+        // A comma inside a string value is not a trailing comma.
+        assert_eq!(parse_arguments(r#"{"a": "x,}"#), json!({"a": "x,}"}));
+        // Unrepairable input keeps the raw string.
+        assert_eq!(parse_arguments("not json at all"), json!("not json at all"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_is_separate_and_not_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(server.uri(), None);
+        let events = collect(&provider, req("m")).await;
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ReasoningDelta("thinking".to_string()),
+                StreamEvent::TextDelta("answer".to_string()),
+                StreamEvent::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_options_rejection_retries_without_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_string_contains(
+                "\"stream_options\"",
+            ))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("unknown field stream_options"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(server.uri(), None);
+        let events = collect(&provider, req("m")).await;
+        assert_eq!(
+            events,
+            vec![StreamEvent::TextDelta("ok".to_string()), StreamEvent::Done,]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_arguments_are_repaired() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{path: \\\"a.rs\\\",\"}}]}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(server.uri(), None);
+        let events = collect(&provider, req("m")).await;
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "c1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "a.rs"}),
+                }),
+                StreamEvent::Done,
+            ]
+        );
+    }
+
+    #[test]
     fn request_body_maps_assistant_tool_calls_and_tool_results() {
         let request = ChatRequest {
             model: "m".to_string(),
@@ -497,10 +756,13 @@ mod tests {
                 json_schema: json!({"type": "object"}),
             }],
         };
-        let body = request_body(&request);
+        let body = request_body(&request, true);
         assert_eq!(body["model"], json!("m"));
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
+        assert!(request_body(&request, false)
+            .get("stream_options")
+            .is_none());
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], json!("assistant"));
         assert_eq!(messages[0]["tool_calls"][0]["id"], json!("c1"));
@@ -526,7 +788,7 @@ mod tests {
 
     #[test]
     fn request_body_omits_tools_when_empty() {
-        assert!(request_body(&req("m")).get("tools").is_none());
+        assert!(request_body(&req("m"), true).get("tools").is_none());
     }
 
     #[tokio::test]

@@ -59,6 +59,9 @@ pub struct Usage {
 #[serde(rename_all = "snake_case")]
 pub enum StreamEvent {
     TextDelta(String),
+    /// Model thinking, when the server streams `reasoning_content`.
+    /// Displayed by the UI but never persisted as assistant text.
+    ReasoningDelta(String),
     ToolCall(ToolCall),
     Usage(Usage),
     Done,

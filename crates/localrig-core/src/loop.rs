@@ -22,6 +22,7 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum AgentEvent {
     TextDelta(String),
+    ReasoningDelta(String),
     ToolCallStarted(ToolCall),
     ApprovalRequested(ApprovalRequest),
     ToolCallDenied(ToolCall),
@@ -290,6 +291,11 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                     Ok(StreamEvent::TextDelta(delta)) => {
                         text.push_str(&delta);
                         sink.on_event(AgentEvent::TextDelta(delta));
+                    }
+                    Ok(StreamEvent::ReasoningDelta(delta)) => {
+                        // Forward for display only; reasoning is
+                        // never persisted as assistant text.
+                        sink.on_event(AgentEvent::ReasoningDelta(delta));
                     }
                     Ok(StreamEvent::ToolCall(call)) => pending.push(call),
                     Ok(StreamEvent::Usage(usage)) => {
