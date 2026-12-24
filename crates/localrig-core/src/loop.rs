@@ -11,6 +11,7 @@ use crate::{
 };
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,15 +106,53 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         sink: &dyn EventSink,
         cancel: &CancellationToken,
     ) -> CoreResult<LoopOutcome> {
-        let mut history = vec![Message {
+        // Resume from the session store when present: a fresh `run`
+        // per user message must not forget earlier turns. Tool results
+        // are recorded as `ToolResult` events, not messages, so they
+        // are rebuilt as `Tool` messages (name from the call map).
+        let mut history: Vec<Message> = Vec::new();
+        if let Some(store) = &self.session {
+            let events = store.load(session_id.clone()).await?;
+            let mut call_names: HashMap<String, String> = HashMap::new();
+            for event in &events {
+                match event {
+                    SessionEvent::ToolCall(call) => {
+                        call_names.insert(call.id.clone(), call.name.clone());
+                    }
+                    SessionEvent::Message(message) => {
+                        for call in &message.tool_calls {
+                            call_names.insert(call.id.clone(), call.name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for event in events {
+                match event {
+                    SessionEvent::Message(message) => history.push(message),
+                    SessionEvent::ToolResult { call_id, output } => history.push(Message {
+                        role: Role::Tool,
+                        content: output.content,
+                        tool_calls: vec![],
+                        tool_call_id: Some(call_id.clone()),
+                        name: call_names.get(&call_id).cloned(),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        history.push(Message {
             role: Role::User,
             content: prompt.to_string(),
             tool_calls: vec![],
             tool_call_id: None,
             name: None,
-        }];
-        self.record(&session_id, &SessionEvent::Message(history[0].clone()))
-            .await?;
+        });
+        self.record(
+            &session_id,
+            &SessionEvent::Message(history[history.len() - 1].clone()),
+        )
+        .await?;
         let mut turns = 0;
         let mut total_usage = Usage {
             prompt_tokens: 0,
@@ -434,6 +473,58 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    // ENV_LOCK must span the awaits so the temp home stays put.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn second_run_resumes_prior_history_and_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("LOCALRIG_HOME").ok();
+        std::env::set_var("LOCALRIG_HOME", dir.path());
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new().unwrap());
+        let id = store.create("fake-model").await.unwrap();
+        let agent = loop_with(
+            FakeProvider::new(vec![
+                vec![StreamEvent::ToolCall(call("c1", "ping")), StreamEvent::Done],
+                vec![StreamEvent::TextDelta("pong".into()), StreamEvent::Done],
+                vec![StreamEvent::TextDelta("second".into()), StreamEvent::Done],
+            ]),
+            FakeApprover::new(vec![]),
+            &["echo"],
+            &[],
+        )
+        .with_session(store.clone());
+        agent
+            .run(
+                id.clone(),
+                "echo ping",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        agent
+            .run(
+                id,
+                "second prompt",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let requests = agent.provider.requests.lock().unwrap();
+        let second = requests.last().unwrap();
+        assert_eq!(second.messages.first().unwrap().content, "echo ping");
+        assert!(second.messages.iter().any(|m| m.role == Role::Tool
+            && m.tool_call_id.as_deref() == Some("c1")
+            && m.name.as_deref() == Some("echo")));
+        assert_eq!(second.messages.last().unwrap().content, "second prompt");
+        match saved {
+            Some(v) => std::env::set_var("LOCALRIG_HOME", v),
+            None => std::env::remove_var("LOCALRIG_HOME"),
+        }
     }
 
     #[tokio::test]

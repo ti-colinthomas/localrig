@@ -1,7 +1,19 @@
+import type { SessionEventWire } from './helpers'
+
 export interface SessionSummary {
   id: string
   created_at: string
   model: string
+  /** First line of the first user message, if any. */
+  preview: string | null
+  message_count: number
+}
+
+export interface ServerStatus {
+  ok: boolean
+  model: string
+  workspace_root: string
+  tools: string[]
 }
 
 /** First hit sets the HttpOnly per-run-token cookie (see /api/bootstrap
@@ -11,11 +23,15 @@ export async function bootstrap(): Promise<void> {
   if (!res.ok) throw new Error(`bootstrap failed: ${res.status}`)
 }
 
-export async function checkHealth(): Promise<boolean> {
+/** `null` when the server is unreachable, so the UI can show a
+ * disconnected state instead of a stale status. */
+export async function checkStatus(): Promise<ServerStatus | null> {
   try {
-    return (await fetch('/api/health')).ok
+    const res = await fetch('/api/health')
+    if (!res.ok) return null
+    return (await res.json()) as ServerStatus
   } catch {
-    return false
+    return null
   }
 }
 
@@ -32,7 +48,25 @@ export async function createSession(): Promise<string> {
   return body.session_id
 }
 
+export async function getSession(id: string): Promise<SessionEventWire[]> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`)
+  if (!res.ok) throw new Error(`load session failed: ${res.status}`)
+  return (await res.json()) as SessionEventWire[]
+}
+
+export async function deleteSession(id: string): Promise<void> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+  if (!res.ok) throw new Error(`delete session failed: ${res.status}`)
+}
+
 export function chatSocketUrl(): string {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${location.host}/ws/chat`
+}
+
+export function terminalSocketUrl(): string {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${location.host}/ws/terminal`
 }

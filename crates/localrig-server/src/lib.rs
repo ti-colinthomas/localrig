@@ -5,7 +5,7 @@
 //! Security guards apply to every route, upgrades included.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Path as RoutePath, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -202,10 +202,23 @@ pub fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
 #[derive(Serialize)]
 struct Health {
     ok: bool,
+    model: String,
+    workspace_root: String,
+    tools: Vec<String>,
 }
 
-async fn health() -> Json<Health> {
-    Json(Health { ok: true })
+async fn health<P: ModelProvider + Clone>(State(state): State<Arc<AppState<P>>>) -> Json<Health> {
+    Json(Health {
+        ok: true,
+        model: state.model.clone(),
+        workspace_root: state.workspace_root.display().to_string(),
+        tools: state
+            .tools
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect(),
+    })
 }
 
 /// Hand the per-run token to the same-origin page as an `HttpOnly`
@@ -290,6 +303,34 @@ async fn list_sessions<P: ModelProvider + Clone>(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+async fn get_session<P: ModelProvider + Clone>(
+    State(state): State<Arc<AppState<P>>>,
+    RoutePath(id): RoutePath<SessionId>,
+) -> Result<Json<Value>, StatusCode> {
+    state.store.load(id).await.map_or_else(
+        |e| {
+            Err(if e.to_string().contains("no such session") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
+        },
+        |events| Ok(Json(json!(events))),
+    )
+}
+
+async fn delete_session<P: ModelProvider + Clone>(
+    State(state): State<Arc<AppState<P>>>,
+    RoutePath(id): RoutePath<SessionId>,
+) -> Result<StatusCode, StatusCode> {
+    state
+        .store
+        .delete(id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 // --- Chat WebSocket -----------------------------------------------------
 
 type PendingApprovals = Arc<Mutex<HashMap<Uuid, oneshot::Sender<bool>>>>;
@@ -338,6 +379,9 @@ enum ChatFrame {
         id: Uuid,
         approved: bool,
     },
+    Cancel {
+        session_id: SessionId,
+    },
 }
 
 async fn chat_ws<P: ModelProvider + Clone + 'static>(
@@ -365,6 +409,8 @@ async fn handle_chat<P: ModelProvider + Clone + 'static>(
     let approver = WsApprover {
         pending: pending.clone(),
     };
+    let cancels: Arc<Mutex<HashMap<SessionId, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     while let Some(frame) = receiver.next().await {
         let Ok(Message::Text(text)) = frame else {
             continue;
@@ -383,14 +429,27 @@ async fn handle_chat<P: ModelProvider + Clone + 'static>(
                 )
                 .with_session(state.store.clone());
                 let cancel = CancellationToken::new();
+                cancels
+                    .lock()
+                    .await
+                    .insert(session_id.clone(), cancel.clone());
                 let sink = sink.clone();
+                let cancels = cancels.clone();
                 tokio::spawn(async move {
-                    let _ = loop_.run(session_id, &content, &sink, &cancel).await;
+                    let _ = loop_
+                        .run(session_id.clone(), &content, &sink, &cancel)
+                        .await;
+                    cancels.lock().await.remove(&session_id);
                 });
             }
             Ok(ChatFrame::ApprovalResponse { id, approved }) => {
                 if let Some(tx) = pending.lock().await.remove(&id) {
                     let _ = tx.send(approved);
+                }
+            }
+            Ok(ChatFrame::Cancel { session_id }) => {
+                if let Some(token) = cancels.lock().await.get(&session_id) {
+                    token.cancel();
                 }
             }
             Err(_) => {}
@@ -473,6 +532,10 @@ where
         .route("/api/health", get(health))
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/sessions", post(create_session).get(list_sessions))
+        .route(
+            "/api/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
         .route("/ws/chat", get(chat_ws))
         .route("/ws/terminal", get(terminal_ws))
         .fallback(fallback)
@@ -608,6 +671,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn health_reports_model_workspace_and_tools() {
+        let state = test_state();
+        let response = app(state, "test-token")
+            .oneshot(req(Method::GET, "/api/health", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["model"], "noop");
+        assert_eq!(value["workspace_root"], ".");
+        assert_eq!(value["tools"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_session_round_trip() {
+        let state = test_state();
+        let created = app(state.clone(), "test-token")
+            .oneshot(req(Method::POST, "/api/sessions", Some("test-token")))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(created.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let loaded = app(state.clone(), "test-token")
+            .oneshot(req(Method::GET, &format!("/api/sessions/{id}"), None))
+            .await
+            .unwrap();
+        assert_eq!(loaded.status(), StatusCode::OK);
+        let events: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(loaded.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1); // header only
+
+        let missing = app(state.clone(), "test-token")
+            .oneshot(req(Method::GET, "/api/sessions/doesnotexist", None))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let deleted = app(state.clone(), "test-token")
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/sessions/{id}"),
+                Some("test-token"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let gone = app(state, "test-token")
+            .oneshot(req(Method::GET, &format!("/api/sessions/{id}"), None))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

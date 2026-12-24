@@ -14,6 +14,11 @@ pub struct SessionSummary {
     pub id: SessionId,
     pub created_at: String,
     pub model: String,
+    /// First line of the first user message, for sidebar titles.
+    /// `None` for a session with no user message yet.
+    pub preview: Option<String>,
+    /// Number of recorded user/assistant messages.
+    pub message_count: usize,
 }
 
 /// Boxed futures (not `async fn`) so the trait is dyn-compatible
@@ -33,6 +38,7 @@ pub trait SessionStore: Send + Sync {
         id: SessionId,
     ) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionEvent>>> + Send + '_>>;
     fn list(&self) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionSummary>>> + Send + '_>>;
+    fn delete(&self, id: SessionId) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>>;
 }
 
 fn path_for(root: &Path, id: &SessionId) -> PathBuf {
@@ -158,24 +164,39 @@ impl SessionStore for FileSessionStore {
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;
                 }
-                let Ok(first) = std::fs::read_to_string(&path) else {
+                let Ok(text) = std::fs::read_to_string(&path) else {
                     continue;
                 };
-                if let Some(SessionEvent::Header {
+                let Some(SessionEvent::Header {
                     id,
                     created_at,
                     model,
-                }) = first
+                }) = text
                     .lines()
                     .next()
                     .and_then(|l| serde_json::from_str(l).ok())
-                {
-                    summaries.push(SessionSummary {
-                        id,
-                        created_at,
-                        model,
-                    });
+                else {
+                    continue;
+                };
+                let mut preview = None;
+                let mut message_count = 0;
+                for line in text.lines().skip(1) {
+                    if let Ok(SessionEvent::Message(message)) = serde_json::from_str(line) {
+                        if matches!(message.role, crate::Role::User | crate::Role::Assistant) {
+                            message_count += 1;
+                        }
+                        if preview.is_none() && message.role == crate::Role::User {
+                            preview = message.content.lines().next().map(|l| l.to_string());
+                        }
+                    }
                 }
+                summaries.push(SessionSummary {
+                    id,
+                    created_at,
+                    model,
+                    preview,
+                    message_count,
+                });
             }
             summaries.sort_by(|a, b| {
                 b.created_at
@@ -183,6 +204,17 @@ impl SessionStore for FileSessionStore {
                     .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
             });
             Ok(summaries)
+        })
+    }
+
+    fn delete(&self, id: SessionId) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>> {
+        let path = path_for(&self.root, &id);
+        Box::pin(async move {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(CoreError::Io(e)),
+            }
         })
     }
 }
@@ -276,6 +308,57 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, id);
         assert_eq!(summaries[0].model, "test-model");
+    }
+
+    #[tokio::test]
+    async fn list_reports_preview_and_message_count_and_delete_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_id, summaries) = with_home(&dir, async || {
+            let store = FileSessionStore::new().unwrap();
+            let id = store.create("m").await.unwrap();
+            store
+                .append(
+                    id.clone(),
+                    &SessionEvent::Message(Message {
+                        role: Role::User,
+                        content: "fix the flaky test\nsecond line".into(),
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                        name: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            store
+                .append(
+                    id.clone(),
+                    &SessionEvent::Message(Message {
+                        role: Role::Assistant,
+                        content: "on it".into(),
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                        name: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            let summaries = store.list().await.unwrap();
+            (id, summaries)
+        })
+        .await;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].preview.as_deref(), Some("fix the flaky test"));
+        assert_eq!(summaries[0].message_count, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        with_home(&dir, async || {
+            let store = FileSessionStore::new().unwrap();
+            let id = store.create("m").await.unwrap();
+            store.delete(id.clone()).await.unwrap();
+            store.delete(id).await.unwrap(); // idempotent
+            assert!(store.list().await.unwrap().is_empty());
+        })
+        .await;
     }
 
     #[tokio::test]
