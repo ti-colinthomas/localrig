@@ -69,6 +69,7 @@ pub async fn build_tools(config: &Config) -> ToolRegistry {
     registry.register(Arc::new(ReadFile));
     registry.register(Arc::new(WriteFile));
     registry.register(Arc::new(EditFile));
+    registry.register(Arc::new(Patch));
     registry.register(Arc::new(Grep));
     registry.register(Arc::new(GlobSearch));
     registry.register(Arc::new(RunCommand));

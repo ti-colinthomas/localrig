@@ -42,12 +42,64 @@ fn optional_u64(args: &Value, name: &str) -> CoreResult<Option<u64>> {
     }
 }
 
+fn optional_bool(args: &Value, name: &str) -> CoreResult<bool> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(CoreError::Tool(format!(
+            "argument {name} must be a boolean"
+        ))),
+    }
+}
+
 fn optional_str<'a>(args: &'a Value, name: &str, default: &'a str) -> CoreResult<&'a str> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => Ok(s),
         Some(_) => Err(CoreError::Tool(format!("argument {name} must be a string"))),
     }
+}
+
+/// Apply one `old` → `new` replacement. Without `replace_all`,
+/// zero or multiple matches is an error (the file must not be
+/// guessed at). Returns the new text and the replacement count.
+fn apply_replacement(
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> CoreResult<(String, usize)> {
+    if old.is_empty() {
+        return Err(CoreError::Tool("old_text must not be empty".to_string()));
+    }
+    let matches = text.matches(old).count();
+    if matches == 0 {
+        return Err(CoreError::Tool(
+            "old_text not found (0 matches)".to_string(),
+        ));
+    }
+    if !replace_all && matches > 1 {
+        return Err(CoreError::Tool(format!(
+            "old_text must occur exactly once, found {matches}; use replaceAll to replace every occurrence"
+        )));
+    }
+    Ok((
+        if replace_all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        },
+        matches,
+    ))
+}
+
+/// One-line diff summary for a single edit, so the model can
+/// verify its own change without re-reading the file.
+fn diff_summary(path: &Path, old: &str, new: &str, count: usize) -> String {
+    format!(
+        "{}: replaced {count} occurrence(s)\n- {old}\n+ {new}",
+        path.display()
+    )
 }
 
 fn read_text(path: &Path) -> CoreResult<String> {
@@ -169,7 +221,7 @@ impl Tool for EditFile {
         "edit_file"
     }
     fn description(&self) -> &str {
-        "Replace `old_text` with `new_text`. `old_text` must occur exactly once; the file is left untouched otherwise."
+        "Replace `old_text` with `new_text`. Without `replaceAll`, `old_text` must occur exactly once; with it, every occurrence is replaced. Returns a diff summary; the file is left untouched on error."
     }
     fn permission(&self) -> PermissionClass {
         PermissionClass::Mutating
@@ -180,7 +232,8 @@ impl Tool for EditFile {
             "properties": {
                 "path": { "type": "string" },
                 "old_text": { "type": "string" },
-                "new_text": { "type": "string" }
+                "new_text": { "type": "string" },
+                "replaceAll": { "type": "boolean" }
             },
             "required": ["path", "old_text", "new_text"]
         })
@@ -194,16 +247,132 @@ impl Tool for EditFile {
             let path = resolve_in_workspace(ctx, required_str(&args, "path")?)?;
             let old_text = required_str(&args, "old_text")?;
             let new_text = required_str(&args, "new_text")?;
+            let replace_all = optional_bool(&args, "replaceAll")?;
             let text = read_text(&path)?;
-            let matches = text.matches(old_text).count();
-            if matches != 1 {
-                return Err(CoreError::Tool(format!(
-                    "old_text must occur exactly once, found {matches}"
-                )));
-            }
-            let edited = text.replacen(old_text, new_text, 1);
+            let (edited, count) = apply_replacement(&text, old_text, new_text, replace_all)?;
             std::fs::write(&path, edited).map_err(|e| CoreError::Tool(e.to_string()))?;
-            Ok(output(String::new()))
+            Ok(output(diff_summary(&path, old_text, new_text, count)))
+        })
+    }
+}
+
+// --- patch ---
+
+/// One `{path, old, new}` replacement, after argument parsing.
+struct PatchEdit {
+    path: PathBuf,
+    old_text: String,
+    new_text: String,
+    replace_all: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Patch;
+
+impl Tool for Patch {
+    fn name(&self) -> &str {
+        "patch"
+    }
+    fn description(&self) -> &str {
+        "Apply multiple `{path, old_text, new_text}` replacements in one call. All-or-nothing: a parse error, missing file, or ambiguous `old_text` in any edit changes no file. Returns a summary per touched file."
+    }
+    fn permission(&self) -> PermissionClass {
+        PermissionClass::Mutating
+    }
+    fn json_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_text": { "type": "string" },
+                            "new_text": { "type": "string" },
+                            "replaceAll": { "type": "boolean" }
+                        },
+                        "required": ["path", "old_text", "new_text"]
+                    }
+                }
+            },
+            "required": ["edits"]
+        })
+    }
+    fn call<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<ToolOutput>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(edits) = args.get("edits").and_then(Value::as_array) else {
+                return Err(CoreError::Tool(
+                    "missing or invalid argument: edits (array of {path, old_text, new_text})"
+                        .to_string(),
+                ));
+            };
+            if edits.is_empty() {
+                return Err(CoreError::Tool("edits must not be empty".to_string()));
+            }
+            // Parse phase: no filesystem writes yet.
+            let mut parsed: Vec<PatchEdit> = Vec::with_capacity(edits.len());
+            for edit in edits {
+                parsed.push(PatchEdit {
+                    path: resolve_in_workspace(ctx, required_str(edit, "path")?)?,
+                    old_text: required_str(edit, "old_text")?.to_string(),
+                    new_text: required_str(edit, "new_text")?.to_string(),
+                    replace_all: optional_bool(edit, "replaceAll")?,
+                });
+            }
+            // Apply phase: work on in-memory copies, grouped by file
+            // in first-seen order, so multiple edits to one file
+            // compose and any ambiguity still changes nothing.
+            // (path, original, edited) per file, first-seen order.
+            let mut pending: Vec<(PathBuf, String, String)> = Vec::new();
+            let mut counts: Vec<(PathBuf, usize)> = Vec::new();
+            for edit in &parsed {
+                let idx = match pending.iter().position(|(p, _, _)| *p == edit.path) {
+                    Some(idx) => idx,
+                    None => {
+                        let original = read_text(&edit.path)?;
+                        pending.push((edit.path.clone(), original.clone(), original));
+                        pending.len() - 1
+                    }
+                };
+                let (next, count) = apply_replacement(
+                    &pending[idx].2,
+                    &edit.old_text,
+                    &edit.new_text,
+                    edit.replace_all,
+                )
+                .map_err(|e| CoreError::Tool(format!("{}: {e}", edit.path.display())))?;
+                pending[idx].2 = next;
+                if let Some(entry) = counts.iter_mut().find(|(p, _)| *p == edit.path) {
+                    entry.1 += count;
+                } else {
+                    counts.push((edit.path.clone(), count));
+                }
+            }
+            // Write phase: if a write fails, roll back files already
+            // written to their original contents (best effort).
+            let mut written: Vec<(PathBuf, String)> = Vec::new();
+            for (path, original, edited) in &pending {
+                if let Err(e) = std::fs::write(path, edited) {
+                    for (done_path, done_original) in &written {
+                        let _ = std::fs::write(done_path, done_original);
+                    }
+                    return Err(CoreError::Tool(e.to_string()));
+                }
+                written.push((path.clone(), original.clone()));
+            }
+            let summary = counts
+                .iter()
+                .map(|(path, n)| format!("{}: replaced {n} occurrence(s)", path.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(output(summary))
         })
     }
 }
@@ -604,6 +773,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edit_file_replace_all_and_diff_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "e.txt", "foo bar foo baz foo");
+        let out = EditFile
+            .call(
+                json!({"path": "e.txt", "old_text": "foo", "new_text": "qux", "replaceAll": true}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("e.txt")).unwrap(),
+            "qux bar qux baz qux"
+        );
+        assert!(out.content.contains("replaced 3 occurrence(s)"));
+        assert!(out.content.contains("- foo"));
+        assert!(out.content.contains("+ qux"));
+        // Empty old_text is rejected, file unchanged.
+        assert!(EditFile
+            .call(
+                json!({"path": "e.txt", "old_text": "", "new_text": "x"}),
+                &ctx(&dir)
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn patch_edits_two_files_and_composes_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.txt", "alpha beta");
+        write(&dir, "b.txt", "one two one");
+        let out = Patch
+            .call(
+                json!({"edits": [
+                    {"path": "a.txt", "old_text": "alpha", "new_text": "ALPHA"},
+                    {"path": "a.txt", "old_text": "beta", "new_text": "BETA"},
+                    {"path": "b.txt", "old_text": "one", "new_text": "1", "replaceAll": true}
+                ]}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "ALPHA BETA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "1 two 1"
+        );
+        assert!(out.content.contains("replaced 2 occurrence(s)"));
+    }
+
+    #[tokio::test]
+    async fn patch_is_all_or_nothing_on_ambiguity_and_bad_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.txt", "hello world");
+        write(&dir, "b.txt", "hello hello");
+        // Second edit is ambiguous without replaceAll: neither file changes.
+        assert!(Patch
+            .call(
+                json!({"edits": [
+                    {"path": "a.txt", "old_text": "world", "new_text": "there"},
+                    {"path": "b.txt", "old_text": "hello", "new_text": "hi"}
+                ]}),
+                &ctx(&dir)
+            )
+            .await
+            .is_err());
+        // Malformed edit (missing new_text): nothing changes.
+        assert!(Patch
+            .call(
+                json!({"edits": [
+                    {"path": "a.txt", "old_text": "world", "new_text": "there"},
+                    {"path": "b.txt", "old_text": "hello"}
+                ]}),
+                &ctx(&dir)
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "hello hello"
+        );
+    }
+
+    #[tokio::test]
     async fn grep_finds_nested_and_skips_large_files() {
         let dir = tempfile::tempdir().unwrap();
         write(&dir, "sub/deep/needle.rs", "fn main() {}\n// needle here\n");
@@ -741,12 +1002,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_specs_cover_all_six_with_permissions() {
+    fn registry_specs_cover_all_seven_with_permissions() {
         let mut registry = ToolRegistry::new();
         for tool in [
             Arc::new(ReadFile) as Arc<dyn Tool>,
             Arc::new(WriteFile),
             Arc::new(EditFile),
+            Arc::new(Patch),
             Arc::new(Grep),
             Arc::new(GlobSearch),
             Arc::new(RunCommand),
@@ -761,6 +1023,7 @@ mod tests {
                 "read_file",
                 "write_file",
                 "edit_file",
+                "patch",
                 "grep",
                 "glob",
                 "run_command"
@@ -776,6 +1039,10 @@ mod tests {
         );
         assert_eq!(
             registry.get("edit_file").unwrap().permission(),
+            PermissionClass::Mutating
+        );
+        assert_eq!(
+            registry.get("patch").unwrap().permission(),
             PermissionClass::Mutating
         );
         assert_eq!(
