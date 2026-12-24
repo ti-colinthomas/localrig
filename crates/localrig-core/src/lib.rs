@@ -7,6 +7,7 @@
 #[path = "loop.rs"]
 pub mod agent_loop;
 pub mod config;
+pub mod context_files;
 pub mod error;
 pub mod mcp;
 pub mod paths;
@@ -18,7 +19,8 @@ pub mod tools;
 pub mod types;
 
 pub use agent_loop::{AgentEvent, AgentLoop, EventSink, LoopConfig, LoopOutcome};
-pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConfig};
+pub use config::{Config, McpConfig, McpServerConfig, ModelConfig, PermissionConfig, SystemConfig};
+pub use context_files::{discover as discover_instruction_files, InstructionFile};
 pub use error::{CoreError, CoreResult};
 pub use mcp::{
     connect as connect_mcp, McpClient, McpHttpClient, McpStdioClient, McpTool, McpToolAdapter,

@@ -41,6 +41,13 @@ pub struct LoopConfig {
     pub max_turns: usize,
     pub workspace_root: PathBuf,
     pub tool_timeout: Duration,
+    /// Base system prompt override (`[system]` in config). `None`
+    /// uses [`crate::context_files::DEFAULT_SYSTEM_PROMPT`].
+    /// Discovered instruction files are appended either way.
+    pub system_prompt: Option<String>,
+    /// Base spill directory for over-cap tool output (issue #36).
+    /// `None` disables spill; caps still apply.
+    pub spill_dir: Option<PathBuf>,
 }
 
 impl Default for LoopConfig {
@@ -50,6 +57,8 @@ impl Default for LoopConfig {
             max_turns: 25,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             tool_timeout: Duration::from_secs(60),
+            system_prompt: None,
+            spill_dir: None,
         }
     }
 }
@@ -193,6 +202,28 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                     _ => {}
                 }
             }
+        }
+        // First run for this session: prepend the system prompt
+        // (base + discovered instruction files, issue #37). On
+        // resume the recorded system message is already in
+        // history, so discovery runs once per session.
+        if !history.iter().any(|m| m.role == Role::System) {
+            let files = crate::context_files::discover(&self.config.workspace_root);
+            let base = self
+                .config
+                .system_prompt
+                .as_deref()
+                .unwrap_or(crate::context_files::DEFAULT_SYSTEM_PROMPT);
+            let system = Message {
+                role: Role::System,
+                content: crate::context_files::build_system_prompt(base, &files),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            };
+            history.insert(0, system.clone());
+            self.record_required(&session_id, &SessionEvent::Message(system))
+                .await?;
         }
         history.push(Message {
             role: Role::User,
@@ -709,11 +740,73 @@ mod tests {
             .unwrap();
         let requests = agent.provider.requests.lock().unwrap();
         let second = requests.last().unwrap();
-        assert_eq!(second.messages.first().unwrap().content, "echo ping");
+        // System prompt is prepended once; the first user turn follows.
+        assert_eq!(second.messages.first().unwrap().role, Role::System);
+        assert_eq!(second.messages[1].content, "echo ping");
         assert!(second.messages.iter().any(|m| m.role == Role::Tool
             && m.tool_call_id.as_deref() == Some("c1")
             && m.name.as_deref() == Some("echo")));
         assert_eq!(second.messages.last().unwrap().content, "second prompt");
+        match saved {
+            Some(v) => std::env::set_var("LOCALRIG_HOME", v),
+            None => std::env::remove_var("LOCALRIG_HOME"),
+        }
+    }
+
+    // ENV_LOCK must span the awaits so the temp home stays put.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn agents_md_discovered_once_and_persisted() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("LOCALRIG_HOME").ok();
+        std::env::set_var("LOCALRIG_HOME", home.path());
+        std::fs::write(workspace.path().join("AGENTS.md"), "repo rule: use tabs").unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new().unwrap());
+        let id = store.create("fake-model").await.unwrap();
+        let mut agent = loop_with(
+            FakeProvider::new(vec![
+                vec![StreamEvent::TextDelta("one".into()), StreamEvent::Done],
+                vec![StreamEvent::TextDelta("two".into()), StreamEvent::Done],
+            ]),
+            FakeApprover::new(vec![]),
+            &[],
+            &[],
+        )
+        .with_session(store);
+        agent.config.workspace_root = workspace.path().to_path_buf();
+        agent
+            .run(
+                id.clone(),
+                "first",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        agent
+            .run(
+                id,
+                "second",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let requests = agent.provider.requests.lock().unwrap();
+        let system_count = requests
+            .iter()
+            .map(|r| r.messages.iter().filter(|m| m.role == Role::System).count())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            system_count,
+            vec![1, 1],
+            "system message duplicated on resume"
+        );
+        assert!(requests[0].messages[0]
+            .content
+            .contains("repo rule: use tabs"));
         match saved {
             Some(v) => std::env::set_var("LOCALRIG_HOME", v),
             None => std::env::remove_var("LOCALRIG_HOME"),
@@ -962,6 +1055,7 @@ mod tests {
             kinds,
             vec![
                 "header",
+                "message", // system prompt, issue #37
                 "user",
                 "assistant",
                 "tool_call",

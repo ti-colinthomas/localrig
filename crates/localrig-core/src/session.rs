@@ -28,6 +28,17 @@ pub trait SessionStore: Send + Sync {
         &self,
         model: &str,
     ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>>;
+
+    /// Like [`SessionStore::create`], but records the instruction
+    /// files discovered for this session in the header (issue #37).
+    /// Default: plain [`SessionStore::create`].
+    fn create_with_instructions(
+        &self,
+        model: &str,
+        _instruction_files: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>> {
+        self.create(model)
+    }
     fn append(
         &self,
         id: SessionId,
@@ -62,6 +73,14 @@ impl SessionStore for FileSessionStore {
         &self,
         model: &str,
     ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>> {
+        self.create_with_instructions(model, Vec::new())
+    }
+
+    fn create_with_instructions(
+        &self,
+        model: &str,
+        instruction_files: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>> {
         let root = self.root.clone();
         let model = model.to_string();
         Box::pin(async move {
@@ -71,6 +90,7 @@ impl SessionStore for FileSessionStore {
                 id: id.clone(),
                 created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 model,
+                instruction_files,
             };
             write_line(&path_for(&root, &id), &header)?;
             Ok(id)
@@ -171,6 +191,7 @@ impl SessionStore for FileSessionStore {
                     id,
                     created_at,
                     model,
+                    ..
                 }) = text
                     .lines()
                     .next()
@@ -301,7 +322,7 @@ mod tests {
         assert_eq!(loaded.len(), appended.len() + 1);
         assert!(matches!(
             &loaded[0],
-            SessionEvent::Header { id: header_id, model, created_at }
+            SessionEvent::Header { id: header_id, model, created_at, .. }
                 if header_id == &id && model == "test-model" && !created_at.is_empty()
         ));
         assert_eq!(loaded[1..], appended[..]);

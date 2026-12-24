@@ -49,6 +49,9 @@ pub struct AppState<P: ModelProvider + Clone> {
     pub model: String,
     pub workspace_root: PathBuf,
     pub provider: P,
+    /// Base system prompt override resolved from `[system]` at
+    /// startup; `None` uses the built-in default (issue #37).
+    pub system_prompt: Option<String>,
 }
 
 impl<P: ModelProvider + Clone> AppState<P> {
@@ -56,6 +59,8 @@ impl<P: ModelProvider + Clone> AppState<P> {
         LoopConfig {
             model: self.model.clone(),
             workspace_root: self.workspace_root.clone(),
+            system_prompt: self.system_prompt.clone(),
+            spill_dir: Some(localrig_core::paths::home().join("spill")),
             ..LoopConfig::default()
         }
     }
@@ -110,8 +115,9 @@ pub async fn build_state(config: Config) -> AppState<OpenAiCompatibleProvider> {
         tools: build_tools(&config).await,
         gate: PermissionGate::from_config(&config.permissions),
         model,
-        workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        workspace_root,
         provider: OpenAiCompatibleProvider::new(config.models.base_url, config.models.api_key),
+        system_prompt,
     }
 }
 
@@ -287,7 +293,15 @@ async fn fallback(uri: axum::http::Uri) -> Response {
 async fn create_session<P: ModelProvider + Clone>(
     State(state): State<Arc<AppState<P>>>,
 ) -> Result<Json<Value>, StatusCode> {
-    match state.store.create(&state.model).await {
+    let instruction_files = localrig_core::discover_instruction_files(&state.workspace_root)
+        .iter()
+        .map(|f| f.path.display().to_string())
+        .collect();
+    match state
+        .store
+        .create_with_instructions(&state.model, instruction_files)
+        .await
+    {
         Ok(id) => Ok(Json(json!({ "session_id": id.to_string() }))),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -628,6 +642,7 @@ mod tests {
             model: "noop".to_string(),
             workspace_root: PathBuf::from("."),
             provider: NoopProvider,
+            system_prompt: None,
         })
     }
 

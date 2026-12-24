@@ -67,6 +67,18 @@ pub struct McpConfig {
     pub servers: Vec<McpServerConfig>,
 }
 
+/// Base system prompt override. `prompt_file` (relative paths
+/// resolve against the workspace root) wins over inline `prompt`;
+/// an unreadable file falls back to `prompt`, then to the built-in
+/// default in [`crate::context_files`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SystemConfig {
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -75,6 +87,26 @@ pub struct Config {
     pub models: ModelConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub system: SystemConfig,
+}
+
+impl Config {
+    /// Resolve the configured base system prompt, if any.
+    pub fn resolve_system_prompt(&self, workspace_root: &std::path::Path) -> Option<String> {
+        if let Some(file) = &self.system.prompt_file {
+            let path = std::path::Path::new(file);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace_root.join(path)
+            };
+            if let Ok(content) = std::fs::read_to_string(&resolved) {
+                return Some(content);
+            }
+        }
+        self.system.prompt.clone()
+    }
 }
 
 impl Config {
@@ -182,6 +214,31 @@ mod tests {
                     url: "http://127.0.0.1:8080/mcp".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn system_prompt_inline_and_file_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+            [system]
+            prompt = "inline prompt"
+            prompt_file = "prompt.txt"
+            "#,
+        )
+        .unwrap();
+        let config = with_home(&dir, Config::load).unwrap();
+        // Missing prompt_file falls back to the inline prompt.
+        assert_eq!(
+            config.resolve_system_prompt(dir.path()).as_deref(),
+            Some("inline prompt")
+        );
+        std::fs::write(dir.path().join("prompt.txt"), "from file").unwrap();
+        assert_eq!(
+            config.resolve_system_prompt(dir.path()).as_deref(),
+            Some("from file")
         );
     }
 

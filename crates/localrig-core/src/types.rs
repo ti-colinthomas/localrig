@@ -119,6 +119,12 @@ pub enum SessionEvent {
         id: SessionId,
         created_at: String,
         model: String,
+        /// Instruction files discovered at session creation
+        /// (issue #37). Empty for sessions created before the
+        /// field existed; the injected set is also recoverable
+        /// from the recorded system message.
+        #[serde(default)]
+        instruction_files: Vec<String>,
     },
     Message(Message),
     ToolCall(ToolCall),
@@ -259,7 +265,17 @@ mod tests {
             id: SessionId::new(),
             created_at: "2026-12-23T15:00:00Z".to_string(),
             model: "llama3.1:8b".to_string(),
+            instruction_files: vec!["/repo/AGENTS.md".to_string()],
         });
+        // Pre-#37 headers without the field still deserialize.
+        let old: SessionEvent = serde_json::from_str(
+            r#"{"header":{"id":"0123456789abcdef0123456789abcdef","created_at":"2026-12-23T15:00:00Z","model":"m"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            SessionEvent::Header { instruction_files, .. } if instruction_files.is_empty()
+        ));
         round_trip(&SessionEvent::Message(sample_message()));
         round_trip(&SessionEvent::ToolCall(sample_call()));
         round_trip(&SessionEvent::ToolResult {

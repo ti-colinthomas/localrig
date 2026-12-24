@@ -74,6 +74,7 @@ async fn start_server<P: ModelProvider + Clone + 'static>(provider: P) -> (u16, 
         model: "fake-model".to_string(),
         workspace_root: std::env::temp_dir(),
         provider,
+        system_prompt: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
