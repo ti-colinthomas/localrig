@@ -17,7 +17,7 @@
     groupLabel,
     isMutating,
     relativeTime,
-    stripAnsi,
+    splitAnsi,
     toolIcon,
     toolSummary,
     truncate,
@@ -195,9 +195,11 @@
         }
       }
     } else if ('usage' in event) {
+      // Accumulate across turns, matching the resume path which
+      // sums every recorded Usage event.
       usage = {
-        prompt: event.usage.prompt_tokens,
-        completion: event.usage.completion_tokens,
+        prompt: (usage?.prompt ?? 0) + event.usage.prompt_tokens,
+        completion: (usage?.completion ?? 0) + event.usage.completion_tokens,
       }
     } else if ('error' in event) {
       busy = false
@@ -362,12 +364,29 @@
     termWs = null
   }
 
+  // One decoder for the terminal's lifetime: a fresh TextDecoder
+  // per chunk turns a UTF-8 sequence split across chunks into
+  // replacement characters. `termAnsiPending` likewise holds a
+  // trailing ANSI sequence cut by a chunk boundary.
+  let termDecoder: TextDecoder | null = null
+  let termAnsiPending = ''
+
+  function appendTermText(raw: string): void {
+    const { complete, pending } = splitAnsi(termAnsiPending + raw)
+    termAnsiPending = pending
+    const merged = termLines.length > 0 ? termLines[termLines.length - 1] + complete : complete
+    const parts = merged.split('\n')
+    termLines = [...termLines.slice(0, -1), ...parts].slice(-500)
+  }
+
   function openTerminal(): void {
     if (terminalOpen) {
       closeTerminal()
       return
     }
     terminalOpen = true
+    termDecoder = new TextDecoder('utf-8')
+    termAnsiPending = ''
     termWs = new WebSocket(terminalSocketUrl())
     termWs.binaryType = 'arraybuffer'
     termWs.onopen = () => {
@@ -375,13 +394,10 @@
     }
     termWs.onmessage = (msg: MessageEvent) => {
       if (typeof msg.data === 'string') {
-        termLines = [...termLines, msg.data].slice(-500)
+        appendTermText(msg.data)
         return
       }
-      const text = stripAnsi(new TextDecoder().decode(msg.data as ArrayBuffer))
-      const merged = termLines.length > 0 ? termLines[termLines.length - 1] + text : text
-      const parts = merged.split('\n')
-      termLines = [...termLines.slice(0, -1), ...parts].slice(-500)
+      appendTermText(termDecoder!.decode(new Uint8Array(msg.data as ArrayBuffer), { stream: true }))
     }
     termWs.onclose = () => {
       if (terminalOpen) termLines = [...termLines, '[terminal closed]']
@@ -392,11 +408,22 @@
   function termKeydown(e: KeyboardEvent): void {
     if (!termWs || termWs.readyState !== WebSocket.OPEN) return
     let bytes: string | null = null
-    if (e.key === 'Enter') bytes = '\n'
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      // Control keys first: a single-character key (e.g. 'c') must
+      // not win over Ctrl+C. Map the full control range, not just
+      // C/D.
+      const key = e.key.toLowerCase()
+      if (key >= 'a' && key <= 'z') bytes = String.fromCharCode(key.charCodeAt(0) - 96)
+      else if (key === ' ' || key === '@') bytes = '\x00'
+      else if (key === '[') bytes = '\x1b'
+      else if (key === '\\') bytes = '\x1c'
+      else if (key === ']') bytes = '\x1d'
+      else if (key === '^') bytes = '\x1e'
+      else if (key === '_') bytes = '\x1f'
+      else if (key === '?') bytes = '\x7f'
+    } else if (e.key === 'Enter') bytes = '\n'
     else if (e.key === 'Backspace') bytes = '\x7f'
     else if (e.key.length === 1) bytes = e.key
-    else if (e.ctrlKey && e.key.toLowerCase() === 'c') bytes = '\x03'
-    else if (e.ctrlKey && e.key.toLowerCase() === 'd') bytes = '\x04'
     else if (e.key === 'ArrowUp') bytes = '\x1b[A'
     else if (e.key === 'ArrowDown') bytes = '\x1b[B'
     else if (e.key === 'ArrowRight') bytes = '\x1b[C'
@@ -412,15 +439,21 @@
       try {
         await bootstrap()
         status = await checkStatus()
+      } catch (e) {
+        status = null
+        errorMsg = e instanceof Error ? e.message : String(e)
+      }
+      // Connect regardless of session-load outcome: the chat
+      // socket must not depend on refreshSessions succeeding.
+      connect()
+      try {
         await refreshSessions()
         if (sessions.length > 0) {
           await selectSession(sessions[0].id)
         } else {
           await newSession()
         }
-        connect()
       } catch (e) {
-        status = null
         errorMsg = e instanceof Error ? e.message : String(e)
       }
     })()
@@ -659,7 +692,7 @@
       <div class="tool-body">
         {#if block.name === 'edit_file' && argString(block, 'old_text') !== undefined && argString(block, 'new_text') !== undefined}
           <div class="diff" aria-label="Edit diff">
-            {#each diffLines(argString(block, 'old_text')!, argString(block, 'new_text')!) as line (line.text + line.type)}
+            {#each diffLines(argString(block, 'old_text')!, argString(block, 'new_text')!) as line, i (i)}
               <div class="diff-line {line.type}">
                 <span aria-hidden="true">{line.type === 'add' ? '+' : line.type === 'del' ? '−' : ' '}</span>
                 <span>{line.text || ' '}</span>

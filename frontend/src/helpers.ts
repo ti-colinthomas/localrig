@@ -272,6 +272,29 @@ export function stripAnsi(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[()#%]./g, '')
     .replace(/\x1b[@-Z\\-_]/g, '')
     .replace(/\r/g, '')
+}
+
+/** Split off a trailing ANSI escape sequence that may be incomplete
+ * because a PTY chunk boundary cut it in half. The caller keeps
+ * `pending` and prepends it to the next chunk, so split sequences
+ * are stripped whole instead of leaking as escape soup. */
+export function splitAnsi(text: string): { complete: string; pending: string } {
+  const esc = text.lastIndexOf('\x1b')
+  if (esc === -1) return { complete: text, pending: '' }
+  const tail = text.slice(esc)
+  if (isCompleteAnsi(tail)) return { complete: stripAnsi(text), pending: '' }
+  return { complete: stripAnsi(text.slice(0, esc)), pending: tail }
+}
+
+function isCompleteAnsi(tail: string): boolean {
+  if (tail.length < 2) return false
+  const next = tail[1]
+  if (next === '(' || next === ')' || next === '#' || next === '%') return tail.length >= 3
+  if (next === '[') return /^\x1b\[[0-?]*[ -/]*[@-~]$/.test(tail)
+  if (next === ']') return tail.includes('\x07') || tail.includes('\x1b\\')
+  // Two-character escape, e.g. ESC c or ESC 7.
+  return true
 }

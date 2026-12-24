@@ -340,9 +340,30 @@ struct WsApprover {
     pending: PendingApprovals,
 }
 
+/// Removes the pending entry when dropped, so a timeout (or a
+/// cancelled `approve` future) never leaks the sender: a late
+/// client response would otherwise find an entry that nobody
+/// reads, and the map would grow forever.
+struct ApprovalGuard {
+    pending: PendingApprovals,
+    id: Uuid,
+}
+
+impl Drop for ApprovalGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 impl Approver for WsApprover {
     async fn approve(&self, req: ApprovalRequest) -> CoreResult<bool> {
         let (tx, rx) = oneshot::channel();
+        let _guard = ApprovalGuard {
+            pending: self.pending.clone(),
+            id: req.id,
+        };
         self.pending.lock().await.insert(req.id, tx);
         // 5-minute timeout counts as a denial.
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
@@ -409,8 +430,11 @@ async fn handle_chat<P: ModelProvider + Clone + 'static>(
     let approver = WsApprover {
         pending: pending.clone(),
     };
-    let cancels: Arc<Mutex<HashMap<SessionId, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    // Several runs of one session can overlap; each gets its own
+    // token, keyed by run id, so a cancel hits every live run and
+    // one run's completion never drops another run's token.
+    type SessionCancels = HashMap<SessionId, Vec<(Uuid, CancellationToken)>>;
+    let cancels: Arc<Mutex<SessionCancels>> = Arc::new(Mutex::new(HashMap::new()));
     while let Some(frame) = receiver.next().await {
         let Ok(Message::Text(text)) = frame else {
             continue;
@@ -429,17 +453,32 @@ async fn handle_chat<P: ModelProvider + Clone + 'static>(
                 )
                 .with_session(state.store.clone());
                 let cancel = CancellationToken::new();
+                let run_id = Uuid::new_v4();
                 cancels
                     .lock()
                     .await
-                    .insert(session_id.clone(), cancel.clone());
+                    .entry(session_id.clone())
+                    .or_default()
+                    .push((run_id, cancel.clone()));
                 let sink = sink.clone();
                 let cancels = cancels.clone();
                 tokio::spawn(async move {
-                    let _ = loop_
+                    // Surface loop errors to the UI: `run` returns
+                    // `Err` without emitting an `AgentEvent::Error`
+                    // itself (it only records one in the session).
+                    if let Err(e) = loop_
                         .run(session_id.clone(), &content, &sink, &cancel)
-                        .await;
-                    cancels.lock().await.remove(&session_id);
+                        .await
+                    {
+                        sink.on_event(AgentEvent::Error(e));
+                    }
+                    let mut map = cancels.lock().await;
+                    if let Some(runs) = map.get_mut(&session_id) {
+                        runs.retain(|(id, _)| *id != run_id);
+                        if runs.is_empty() {
+                            map.remove(&session_id);
+                        }
+                    }
                 });
             }
             Ok(ChatFrame::ApprovalResponse { id, approved }) => {
@@ -448,8 +487,10 @@ async fn handle_chat<P: ModelProvider + Clone + 'static>(
                 }
             }
             Ok(ChatFrame::Cancel { session_id }) => {
-                if let Some(token) = cancels.lock().await.get(&session_id) {
-                    token.cancel();
+                if let Some(runs) = cancels.lock().await.get(&session_id) {
+                    for (_, token) in runs {
+                        token.cancel();
+                    }
                 }
             }
             Err(_) => {}
@@ -514,6 +555,12 @@ async fn handle_terminal<P: ModelProvider + Clone + 'static>(
                     if sender.send(Message::Binary(chunk.into())).await.is_err() {
                         break;
                     }
+                }
+                // Stop polling once the shell has exited instead
+                // of spinning on the 8 ms timer until disconnect.
+                // `PtySession`'s `Drop` kills the process group.
+                if pty.try_wait().is_some() {
+                    break;
                 }
             }
         }
@@ -728,8 +775,20 @@ mod tests {
         .unwrap();
         assert_eq!(events.len(), 1); // header only
 
-        let missing = app(state.clone(), "test-token")
+        // Malformed ids are rejected at deserialization (400) and
+        // never reach the filesystem; a well-formed but unknown
+        // id is a 404.
+        let malformed = app(state.clone(), "test-token")
             .oneshot(req(Method::GET, "/api/sessions/doesnotexist", None))
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let missing = app(state.clone(), "test-token")
+            .oneshot(req(
+                Method::GET,
+                "/api/sessions/0123456789abcdef0123456789abcdef",
+                None,
+            ))
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);

@@ -5,11 +5,13 @@ use crate::config::McpServerConfig;
 use crate::tools::{PermissionClass, Tool, ToolContext};
 use crate::{CoreError, CoreResult, ToolOutput};
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 
 pub enum McpTransport {
     Stdio { command: String, args: Vec<String> },
@@ -128,21 +130,36 @@ fn parse_tool_result(result: &serde_json::Value) -> ToolOutput {
 // Stdio transport
 // ---------------------------------------------------------------------
 
+/// Bound on one stdio request: a server that never replies must
+/// not park a tokio worker (or the agent loop's tool timeout,
+/// which drops the future) forever. Applies to `build_tools`
+/// `initialize`/`list_tools` as well, which share this path.
+const DEFAULT_MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct McpStdioClient {
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
     child: Mutex<Option<Child>>,
     next_id: AtomicU64,
     request_lock: Mutex<()>,
+    request_timeout: Duration,
 }
 
 impl McpStdioClient {
     pub fn spawn(command: &str, args: &[String]) -> CoreResult<Self> {
+        Self::spawn_with_timeout(command, args, DEFAULT_MCP_REQUEST_TIMEOUT)
+    }
+
+    pub fn spawn_with_timeout(
+        command: &str,
+        args: &[String],
+        request_timeout: Duration,
+    ) -> CoreResult<Self> {
         let mut child = Command::new(command)
             .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
             .spawn()
             .map_err(|e| CoreError::Mcp(format!("failed to spawn MCP server {command}: {e}")))?;
         let stdin = child
@@ -159,11 +176,12 @@ impl McpStdioClient {
             child: Mutex::new(Some(child)),
             next_id: AtomicU64::new(0),
             request_lock: Mutex::new(()),
+            request_timeout,
         })
     }
 
-    fn ensure_alive(&self) -> CoreResult<()> {
-        let mut child = self.child.lock().unwrap();
+    async fn ensure_alive(&self) -> CoreResult<()> {
+        let mut child = self.child.lock().await;
         if let Some(inner) = child.as_mut() {
             match inner.try_wait() {
                 Ok(Some(status)) => {
@@ -179,22 +197,39 @@ impl McpStdioClient {
         Ok(())
     }
 
-    fn request(&self, method: &str, params: serde_json::Value) -> CoreResult<serde_json::Value> {
-        let _guard = self.request_lock.lock().unwrap();
-        self.ensure_alive()?;
+    async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> CoreResult<serde_json::Value> {
+        let _guard = self.request_lock.lock().await;
+        tokio::time::timeout(self.request_timeout, self.request_inner(method, params))
+            .await
+            .map_err(|_| CoreError::Mcp(format!("MCP request {method} timed out")))?
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> CoreResult<serde_json::Value> {
+        self.ensure_alive().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let line =
             serde_json::to_string(&request_body(id, method, params)).map_err(CoreError::Json)?;
         {
-            let mut stdin = self.stdin.lock().unwrap();
-            stdin.write_all(line.as_bytes()).map_err(CoreError::Io)?;
-            stdin.write_all(b"\n").map_err(CoreError::Io)?;
-            stdin.flush().map_err(CoreError::Io)?;
+            let mut stdin = self.stdin.lock().await;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(CoreError::Io)?;
+            stdin.write_all(b"\n").await.map_err(CoreError::Io)?;
+            stdin.flush().await.map_err(CoreError::Io)?;
         }
-        let mut stdout = self.stdout.lock().unwrap();
+        let mut stdout = self.stdout.lock().await;
         loop {
             let mut raw = String::new();
-            match stdout.read_line(&mut raw) {
+            match stdout.read_line(&mut raw).await {
                 Ok(0) => {
                     return Err(CoreError::Mcp(
                         "MCP server process exited (EOF on stdout)".to_string(),
@@ -213,27 +248,31 @@ impl McpStdioClient {
         }
     }
 
-    fn notify(&self, method: &str, params: serde_json::Value) -> CoreResult<()> {
+    async fn notify(&self, method: &str, params: serde_json::Value) -> CoreResult<()> {
         let line =
             serde_json::to_string(&notification_body(method, params)).map_err(CoreError::Json)?;
-        let mut stdin = self.stdin.lock().unwrap();
-        stdin.write_all(line.as_bytes()).map_err(CoreError::Io)?;
-        stdin.write_all(b"\n").map_err(CoreError::Io)?;
-        stdin.flush().map_err(CoreError::Io)
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(CoreError::Io)?;
+        stdin.write_all(b"\n").await.map_err(CoreError::Io)?;
+        stdin.flush().await.map_err(CoreError::Io)
     }
 }
 
 impl McpClient for McpStdioClient {
     fn initialize(&self) -> McpFuture<'_, ()> {
         Box::pin(async move {
-            self.request("initialize", initialize_params())?;
+            self.request("initialize", initialize_params()).await?;
             self.notify("notifications/initialized", serde_json::json!({}))
+                .await
         })
     }
 
     fn list_tools(&self) -> McpFuture<'_, Vec<McpTool>> {
         Box::pin(async move {
-            let result = self.request("tools/list", serde_json::json!({}))?;
+            let result = self.request("tools/list", serde_json::json!({})).await?;
             parse_tools(&result)
         })
     }
@@ -241,10 +280,12 @@ impl McpClient for McpStdioClient {
     fn call_tool(&self, name: &str, args: serde_json::Value) -> McpFuture<'_, ToolOutput> {
         let name = name.to_string();
         Box::pin(async move {
-            let result = self.request(
-                "tools/call",
-                serde_json::json!({ "name": name, "arguments": args }),
-            )?;
+            let result = self
+                .request(
+                    "tools/call",
+                    serde_json::json!({ "name": name, "arguments": args }),
+                )
+                .await?;
             Ok(parse_tool_result(&result))
         })
     }
@@ -252,9 +293,11 @@ impl McpClient for McpStdioClient {
 
 impl Drop for McpStdioClient {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
+        // `start_kill` is synchronous (SIGKILL on Unix) and safe in
+        // Drop; the async `kill` would wait and must not run here.
+        if let Ok(mut child) = self.child.try_lock() {
             if let Some(mut child) = child.take() {
-                let _ = child.kill();
+                let _ = child.start_kill();
             }
         }
     }
@@ -290,7 +333,7 @@ impl McpHttpClient {
                 "application/json, text/event-stream",
             )
             .json(&body);
-        if let Some(session) = self.session_id.lock().unwrap().clone() {
+        if let Some(session) = self.session_id.lock().await.clone() {
             request = request.header("Mcp-Session-Id", session);
         }
         let response = request
@@ -303,7 +346,7 @@ impl McpHttpClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         if let Some(session) = session.clone() {
-            *self.session_id.lock().unwrap() = Some(session);
+            *self.session_id.lock().await = Some(session);
         }
         let status = response.status();
         let text = response
@@ -311,10 +354,10 @@ impl McpHttpClient {
             .await
             .map_err(|e| CoreError::Mcp(format!("failed to read MCP response: {e}")))?;
         if !status.is_success() {
-            return Err(CoreError::Mcp(format!(
-                "MCP HTTP {status}: {}",
-                &text[..text.len().min(200)]
-            )));
+            // Truncate by char, not byte: slicing at byte 200 can
+            // land inside a multi-byte character and panic.
+            let preview: String = text.chars().take(200).collect();
+            return Err(CoreError::Mcp(format!("MCP HTTP {status}: {preview}")));
         }
         Ok((session, text))
     }
@@ -484,6 +527,48 @@ for line in sys.stdin:
         else:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "got: " + req["params"]["arguments"].get("text", "")}], "isError": False}}), flush=True)
 "#;
+
+    const HANG_SERVER: &str = r#"#!/usr/bin/env python3
+import sys, time
+sys.stdin.readline()  # accept initialize, never reply
+time.sleep(30)
+"#;
+
+    #[tokio::test]
+    async fn stdio_request_times_out_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang_mcp.py");
+        std::fs::write(&script, HANG_SERVER).unwrap();
+        let client = McpStdioClient::spawn_with_timeout(
+            "python3",
+            &[script.to_string_lossy().into_owned()],
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = client.initialize().await.unwrap_err();
+        let CoreError::Mcp(m) = &err else {
+            panic!("expected Mcp error, got {err:?}")
+        };
+        assert!(m.contains("timed out"), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn http_error_body_with_non_ascii_does_not_panic() {
+        let server = http_server().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("€".repeat(300)))
+            .mount(&server)
+            .await;
+        let client = McpHttpClient::new(format!("{}/mcp", server.uri()));
+        let err = client.initialize().await.unwrap_err();
+        let CoreError::Mcp(m) = &err else {
+            panic!("expected Mcp error, got {err:?}")
+        };
+        assert!(m.contains("MCP HTTP 500"), "{err:?}");
+    }
 
     #[tokio::test]
     async fn stdio_round_trip_and_error() {

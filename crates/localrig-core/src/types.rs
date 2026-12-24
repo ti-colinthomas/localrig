@@ -3,6 +3,7 @@
 //! Serializes to the JSON shapes the model providers and the JSONL
 //! session store exchange; see issue #8.
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -65,8 +66,30 @@ pub enum StreamEvent {
 
 /// Stable identifier for a session. The inner value is a UUIDv4 in
 /// simple (32-hex, no hyphens) form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Deserialization validates that shape: ids are joined into a
+/// filesystem path by the session store, so an unvalidated string
+/// (e.g. `../../other/file`) would be a path traversal. The only
+/// constructors are [`SessionId::new`] and this validated
+/// deserializer, so every `SessionId` in the system is 32 hex chars.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SessionId(String);
+
+impl<'de> Deserialize<'de> for SessionId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        if value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(SessionId(value))
+        } else {
+            Err(D::Error::custom(
+                "invalid session id: expected 32 hex characters",
+            ))
+        }
+    }
+}
 
 impl SessionId {
     /// Mint a fresh, unique session id.
@@ -208,6 +231,26 @@ mod tests {
             "not hex: {a}"
         );
         round_trip(&a);
+    }
+
+    #[test]
+    fn session_id_deserialization_rejects_traversal_and_malformed() {
+        for bad in [
+            "../../other/file",
+            "../secret",
+            "abc",
+            "g".repeat(32).as_str(),
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "",
+            "a".repeat(31).as_str(),
+            "a".repeat(33).as_str(),
+        ] {
+            assert!(
+                serde_json::from_str::<SessionId>(&format!("\"{bad}\"")).is_err(),
+                "accepted malformed id: {bad:?}"
+            );
+        }
+        assert!(serde_json::from_str::<SessionId>("\"0123456789abcdef0123456789abcdef\"").is_ok());
     }
 
     #[test]

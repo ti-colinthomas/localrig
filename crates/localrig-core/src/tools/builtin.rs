@@ -5,8 +5,25 @@ use super::{resolve_in_workspace, PermissionClass, Tool, ToolContext};
 use crate::{CoreError, CoreResult, ToolOutput};
 use serde_json::{json, Value};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::Pin;
+
+/// Cap on text a single `read_file` call returns to the model.
+const MAX_READ_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Truncate `text` to `max` bytes on a char boundary, marking the cut.
+fn truncate_output(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_string();
+    out.push_str("\n[output truncated]");
+    out
+}
 
 // --- argument helpers ---
 
@@ -92,7 +109,10 @@ impl Tool for ReadFile {
             if let Some(limit) = limit {
                 lines = Box::new(lines.take(limit as usize));
             }
-            Ok(output(lines.collect::<Vec<_>>().join("\n")))
+            Ok(output(truncate_output(
+                lines.collect::<Vec<_>>().join("\n"),
+                MAX_READ_OUTPUT_BYTES,
+            )))
         })
     }
 }
@@ -191,6 +211,8 @@ impl Tool for EditFile {
 // --- grep ---
 
 const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
+/// Cap on total `grep` output; scanning stops once exceeded.
+const MAX_GREP_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Grep;
@@ -233,18 +255,24 @@ impl Tool for Grep {
                 ),
             };
             let mut hits: Vec<String> = Vec::new();
+            let mut hit_bytes = 0usize;
+            // Canonical root for the per-entry containment check below:
+            // a symlink inside the workspace must not leak files
+            // outside it.
+            let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let entries = if root.is_file() {
                 vec![root.clone()]
             } else {
                 walkdir::WalkDir::new(&root)
+                    .follow_links(false)
                     .into_iter()
                     .filter_entry(|e| e.file_name() != ".git")
                     .filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().is_file())
+                    .filter(|e| e.file_type().is_file() && !e.path().is_symlink())
                     .map(|e| e.into_path())
                     .collect()
             };
-            for path in entries {
+            'search: for path in entries {
                 if let Some(filter) = &glob_filter {
                     // `root` is canonicalized by resolve_in_workspace;
                     // walkdir yields paths under it (macOS /private).
@@ -257,11 +285,19 @@ impl Tool for Grep {
                         continue;
                     }
                 }
-                let Ok(metadata) = std::fs::metadata(&path) else {
+                // Re-check via symlink_metadata (no following) and
+                // canonical containment: defense in depth if a
+                // symlink slipped past the walk filter.
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if metadata.len() > MAX_GREP_FILE_BYTES {
+                if !metadata.is_file() || metadata.len() > MAX_GREP_FILE_BYTES {
                     continue;
+                }
+                if let Ok(canon) = std::fs::canonicalize(&path) {
+                    if !canon.starts_with(&canon_root) {
+                        continue;
+                    }
                 }
                 let Ok(bytes) = std::fs::read(&path) else {
                     continue;
@@ -278,11 +314,19 @@ impl Tool for Grep {
                     .to_string();
                 for (i, line) in text.lines().enumerate() {
                     if pattern.is_match(line) {
-                        hits.push(format!("{rel}:{}: {line}", i + 1));
+                        let hit = format!("{rel}:{}: {line}", i + 1);
+                        hit_bytes += hit.len() + 1;
+                        hits.push(hit);
+                        if hit_bytes > MAX_GREP_OUTPUT_BYTES {
+                            break 'search;
+                        }
                     }
                 }
             }
-            Ok(output(hits.join("\n")))
+            Ok(output(truncate_output(
+                hits.join("\n"),
+                MAX_GREP_OUTPUT_BYTES,
+            )))
         })
     }
 }
@@ -318,7 +362,22 @@ impl Tool for GlobSearch {
     ) -> Pin<Box<dyn Future<Output = CoreResult<ToolOutput>> + Send + 'a>> {
         Box::pin(async move {
             let pattern = required_str(&args, "pattern")?;
-            let full = ctx.workspace_root.join(pattern);
+            // `glob` joins the pattern verbatim, so `../secret.txt`
+            // (or an absolute pattern) would escape the root. Reject
+            // `..` components and absolute patterns up front, then
+            // re-prove containment per hit below.
+            if Path::new(pattern).is_absolute()
+                || Path::new(pattern)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(CoreError::Tool("path escapes workspace root".to_string()));
+            }
+            let root = ctx
+                .workspace_root
+                .canonicalize()
+                .map_err(|_| CoreError::Tool("workspace root does not exist".to_string()))?;
+            let full = root.join(pattern);
             let mut found: Vec<String> = Vec::new();
             for entry in glob::glob(&full.to_string_lossy())
                 .map_err(|e| CoreError::Tool(format!("invalid glob: {e}")))?
@@ -330,7 +389,15 @@ impl Tool for GlobSearch {
                 if path.components().any(|c| c.as_os_str() == ".git") {
                     continue;
                 }
-                if let Ok(rel) = path.strip_prefix(&ctx.workspace_root) {
+                // Resolve symlinks: a link inside the root must not
+                // enumerate files outside it.
+                let Ok(canon) = path.canonicalize() else {
+                    continue;
+                };
+                if !canon.starts_with(&root) {
+                    continue;
+                }
+                if let Ok(rel) = canon.strip_prefix(&root) {
                     found.push(rel.display().to_string());
                 }
             }
@@ -399,9 +466,14 @@ impl Tool for RunCommand {
                     cwd.display()
                 )));
             }
+            // kill_on_drop: a timeout drops this future, and without
+            // it the child would keep running (and writing files).
+            // The agent loop's per-tool timeout drops the same
+            // future, so it inherits the kill.
             let run = tokio::process::Command::new(command)
                 .args(arg_list)
                 .current_dir(&cwd)
+                .kill_on_drop(true)
                 .output();
             let output = tokio::time::timeout(ctx.timeout, run)
                 .await
@@ -587,6 +659,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_command_timeout_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = ctx(&dir);
+        context.timeout = Duration::from_millis(100);
+        let result = RunCommand
+            .call(
+                json!({"command": "sh", "args": ["-c", "sleep 1; touch marker.txt"]}),
+                &context,
+            )
+            .await;
+        assert!(matches!(&result, Err(CoreError::Tool(m)) if m.contains("timed out")));
+        // Outlive the would-be `sleep 1`: a surviving child would
+        // have created the marker.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!dir.path().join("marker.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn glob_rejects_parent_and_absolute_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.rs", "");
+        for pattern in ["../secret.txt", "sub/../../secret.txt", "/etc/passwd"] {
+            let result = GlobSearch
+                .call(json!({"pattern": pattern}), &ctx(&dir))
+                .await;
+            assert!(
+                matches!(&result, Err(CoreError::Tool(m)) if m == "path escapes workspace root"),
+                "pattern {pattern:?}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_and_grep_do_not_follow_symlinks_outside_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        let globbed = GlobSearch
+            .call(json!({"pattern": "escape/*.txt"}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert!(
+            !globbed.content.contains("secret"),
+            "glob leaked: {globbed:?}"
+        );
+        let grepped = Grep
+            .call(json!({"pattern": "needle secret"}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert!(
+            !grepped.content.contains("secret"),
+            "grep leaked: {grepped:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn path_escapes_rejected_for_read_write_and_cwd() {
         let dir = tempfile::tempdir().unwrap();
         for result in [
@@ -598,6 +728,9 @@ mod tests {
                 .await,
             RunCommand
                 .call(json!({"command": "true", "cwd": ".."}), &ctx(&dir))
+                .await,
+            GlobSearch
+                .call(json!({"pattern": "../secret.txt"}), &ctx(&dir))
                 .await,
         ] {
             assert!(

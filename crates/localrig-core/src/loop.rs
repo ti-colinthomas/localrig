@@ -99,6 +99,53 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         Ok(())
     }
 
+    /// Best-effort `SessionEvent::Error` record, so a failed run
+    /// leaves a trace in the session instead of poisoning resume.
+    async fn record_error(&self, session_id: &SessionId, error: &CoreError) {
+        let _ = self
+            .record(
+                session_id,
+                &SessionEvent::Error {
+                    message: error.to_string(),
+                },
+            )
+            .await;
+    }
+
+    /// `record` that also logs the failure as a session error.
+    async fn record_required(
+        &self,
+        session_id: &SessionId,
+        event: &SessionEvent,
+    ) -> CoreResult<()> {
+        if let Err(e) = self.record(session_id, event).await {
+            self.record_error(session_id, &e).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Record a synthetic `ToolResult` for every pending call that
+    /// was not executed, so a resumed run never sends assistant
+    /// `tool_calls` without following tool results (orphans the
+    /// provider rejects). Best effort.
+    async fn record_unexecuted(&self, session_id: &SessionId, pending: &[ToolCall], content: &str) {
+        for call in pending {
+            let _ = self
+                .record(
+                    session_id,
+                    &SessionEvent::ToolResult {
+                        call_id: call.id.clone(),
+                        output: ToolOutput {
+                            content: content.to_string(),
+                            is_error: true,
+                        },
+                    },
+                )
+                .await;
+        }
+    }
+
     pub async fn run(
         &self,
         session_id: SessionId,
@@ -112,7 +159,13 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         // are rebuilt as `Tool` messages (name from the call map).
         let mut history: Vec<Message> = Vec::new();
         if let Some(store) = &self.session {
-            let events = store.load(session_id.clone()).await?;
+            let events = match store.load(session_id.clone()).await {
+                Ok(events) => events,
+                Err(e) => {
+                    self.record_error(&session_id, &e).await;
+                    return Err(e);
+                }
+            };
             let mut call_names: HashMap<String, String> = HashMap::new();
             for event in &events {
                 match event {
@@ -148,7 +201,7 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
             tool_call_id: None,
             name: None,
         });
-        self.record(
+        self.record_required(
             &session_id,
             &SessionEvent::Message(history[history.len() - 1].clone()),
         )
@@ -167,9 +220,9 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                 });
             }
             if turns >= self.config.max_turns {
-                let message = "max turns exceeded";
-                sink.on_event(AgentEvent::Error(CoreError::Tool(message.to_string())));
-                return Err(CoreError::Tool(message.to_string()));
+                // The caller (server chat handler) turns every `Err`
+                // from `run` into an `AgentEvent::Error`.
+                return Err(CoreError::Tool("max turns exceeded".to_string()));
             }
             turns += 1;
             let request = ChatRequest {
@@ -180,13 +233,28 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
             let mut stream = match self.provider.chat(request).await {
                 Ok(stream) => stream,
                 Err(e) => {
-                    sink.on_event(AgentEvent::Error(CoreError::Provider(e.to_string())));
+                    self.record_error(&session_id, &e).await;
                     return Err(e);
                 }
             };
             let mut text = String::new();
             let mut pending: Vec<ToolCall> = Vec::new();
-            while let Some(item) = stream.next().await {
+            loop {
+                // Cancel mid-stream, not just between turns: a
+                // cancelled run discards the partial assistant
+                // message entirely, so nothing is recorded that
+                // could orphan tool calls on resume.
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Ok(LoopOutcome {
+                            turns,
+                            usage: total_usage,
+                        });
+                    }
+                    next = stream.next() => next,
+                };
+                let Some(item) = next else { break };
                 match item {
                     Ok(StreamEvent::TextDelta(delta)) => {
                         text.push_str(&delta);
@@ -197,12 +265,12 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                         total_usage.prompt_tokens += usage.prompt_tokens;
                         total_usage.completion_tokens += usage.completion_tokens;
                         sink.on_event(AgentEvent::Usage(usage));
-                        self.record(&session_id, &SessionEvent::Usage(usage))
+                        self.record_required(&session_id, &SessionEvent::Usage(usage))
                             .await?;
                     }
                     Ok(StreamEvent::Done) => break,
                     Err(e) => {
-                        sink.on_event(AgentEvent::Error(CoreError::Provider(e.to_string())));
+                        self.record_error(&session_id, &e).await;
                         return Err(e);
                     }
                 }
@@ -216,7 +284,7 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                     name: None,
                 };
                 history.push(assistant.clone());
-                self.record(&session_id, &SessionEvent::Message(assistant))
+                self.record_required(&session_id, &SessionEvent::Message(assistant))
                     .await?;
             }
             if pending.is_empty() {
@@ -226,15 +294,37 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                     usage: total_usage,
                 });
             }
-            for call in &pending {
-                let output = self.execute(session_id.clone(), call, sink).await?;
-                history.push(Message {
-                    role: Role::Tool,
-                    content: output.content,
-                    tool_calls: vec![],
-                    tool_call_id: Some(call.id.clone()),
-                    name: Some(call.name.clone()),
-                });
+            for (index, call) in pending.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    self.record_unexecuted(&session_id, &pending[index..], "cancelled by user")
+                        .await;
+                    return Ok(LoopOutcome {
+                        turns,
+                        usage: total_usage,
+                    });
+                }
+                match self.execute(session_id.clone(), call, sink, cancel).await {
+                    Ok(output) => history.push(Message {
+                        role: Role::Tool,
+                        content: output.content,
+                        tool_calls: vec![],
+                        tool_call_id: Some(call.id.clone()),
+                        name: Some(call.name.clone()),
+                    }),
+                    Err(e) => {
+                        // Recording failed mid-execution: repair the
+                        // store with synthetic results for this and
+                        // any unexecuted calls before propagating.
+                        self.record_unexecuted(
+                            &session_id,
+                            &pending[index..],
+                            "tool result not recorded",
+                        )
+                        .await;
+                        self.record_error(&session_id, &e).await;
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -247,12 +337,13 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         session_id: SessionId,
         call: &ToolCall,
         sink: &dyn EventSink,
+        cancel: &CancellationToken,
     ) -> CoreResult<ToolOutput> {
         sink.on_event(AgentEvent::ToolCallStarted(call.clone()));
-        self.record(&session_id, &SessionEvent::ToolCall(call.clone()))
+        self.record_required(&session_id, &SessionEvent::ToolCall(call.clone()))
             .await?;
         let output = match self.gate.decide(&call.name) {
-            GateDecision::Allow => self.run_tool(call).await,
+            GateDecision::Allow => self.run_tool(call, cancel).await,
             GateDecision::Deny => self.deny(call, sink),
             GateDecision::Ask => {
                 let request = ApprovalRequest {
@@ -261,21 +352,34 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
                     tool_call: call.clone(),
                 };
                 sink.on_event(AgentEvent::ApprovalRequested(request.clone()));
-                match self.approver.approve(request).await {
-                    Ok(true) => self.run_tool(call).await,
-                    Ok(false) => self.deny(call, sink),
-                    Err(e) => {
+                // Cancel while waiting for approval: treat as a
+                // denial instead of parking until the approver
+                // (or its timeout) answers.
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
                         sink.on_event(AgentEvent::ToolCallDenied(call.clone()));
                         ToolOutput {
-                            content: format!("approval error: {e}"),
+                            content: "cancelled by user".to_string(),
                             is_error: true,
                         }
                     }
+                    result = self.approver.approve(request) => match result {
+                        Ok(true) => self.run_tool(call, cancel).await,
+                        Ok(false) => self.deny(call, sink),
+                        Err(e) => {
+                            sink.on_event(AgentEvent::ToolCallDenied(call.clone()));
+                            ToolOutput {
+                                content: format!("approval error: {e}"),
+                                is_error: true,
+                            }
+                        }
+                    },
                 }
             }
         };
         sink.on_event(AgentEvent::ToolResult(output.clone()));
-        self.record(
+        self.record_required(
             &session_id,
             &SessionEvent::ToolResult {
                 call_id: call.id.clone(),
@@ -294,7 +398,7 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
         }
     }
 
-    async fn run_tool(&self, call: &ToolCall) -> ToolOutput {
+    async fn run_tool(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolOutput {
         let Some(tool) = self.tools.get(&call.name) else {
             return ToolOutput {
                 content: serde_json::json!({ "error": format!("unknown tool: {}", call.name) })
@@ -306,16 +410,29 @@ impl<P: ModelProvider, A: Approver> AgentLoop<P, A> {
             workspace_root: self.config.workspace_root.clone(),
             timeout: self.config.tool_timeout,
         };
-        match tokio::time::timeout(ctx.timeout, tool.call(call.arguments.clone(), &ctx)).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => ToolOutput {
-                content: e.to_string(),
+        // Cancel mid-tool: dropping the future cancels the call
+        // (and, via `kill_on_drop`, kills a `run_command` child).
+        // The result is recorded by the caller, keeping resume
+        // consistent.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ToolOutput {
+                content: "cancelled by user".to_string(),
                 is_error: true,
             },
-            Err(_) => ToolOutput {
-                content: "tool timed out".to_string(),
-                is_error: true,
-            },
+            result = tokio::time::timeout(ctx.timeout, tool.call(call.arguments.clone(), &ctx)) => {
+                match result {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(e)) => ToolOutput {
+                        content: e.to_string(),
+                        is_error: true,
+                    },
+                    Err(_) => ToolOutput {
+                        content: "tool timed out".to_string(),
+                        is_error: true,
+                    },
+                }
+            }
         }
     }
 }
@@ -325,10 +442,11 @@ mod tests {
     use super::*;
     use crate::config::PermissionConfig;
     use crate::paths::ENV_LOCK;
-    use crate::session::FileSessionStore;
+    use crate::session::{FileSessionStore, SessionSummary};
     use crate::tools::{PermissionClass, Tool};
     use futures_util::stream::Stream;
     use std::collections::VecDeque;
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
 
@@ -440,6 +558,81 @@ mod tests {
         async fn approve(&self, _req: ApprovalRequest) -> CoreResult<bool> {
             *self.calls.lock().unwrap() += 1;
             Ok(self.answers.lock().unwrap().pop_front().unwrap_or(false))
+        }
+    }
+
+    struct SlowApprover;
+
+    impl Approver for SlowApprover {
+        async fn approve(&self, _req: ApprovalRequest) -> CoreResult<bool> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(true)
+        }
+    }
+
+    struct FailProvider;
+
+    impl ModelProvider for FailProvider {
+        fn name(&self) -> &str {
+            "fail"
+        }
+
+        async fn chat(
+            &self,
+            _req: ChatRequest,
+        ) -> CoreResult<Pin<Box<dyn Stream<Item = CoreResult<StreamEvent>> + Send>>> {
+            Err(CoreError::Provider("provider down".to_string()))
+        }
+    }
+
+    /// Wraps a store, failing the first `ToolResult` append so a run
+    /// hits the orphan-repair path in `run`.
+    struct FlakyStore {
+        inner: FileSessionStore,
+        failed_once: Mutex<bool>,
+    }
+
+    impl SessionStore for FlakyStore {
+        fn create(
+            &self,
+            model: &str,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<SessionId>> + Send + '_>> {
+            Box::pin(self.inner.create(model))
+        }
+
+        fn append(
+            &self,
+            id: SessionId,
+            event: &SessionEvent,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>> {
+            let fail = matches!(event, SessionEvent::ToolResult { .. })
+                && !*self.failed_once.lock().unwrap();
+            if fail {
+                *self.failed_once.lock().unwrap() = true;
+                Box::pin(async { Err(CoreError::Session("injected failure".to_string())) })
+            } else {
+                Box::pin(self.inner.append(id, event))
+            }
+        }
+
+        fn load(
+            &self,
+            id: SessionId,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionEvent>>> + Send + '_>> {
+            Box::pin(self.inner.load(id))
+        }
+
+        fn list(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<Vec<SessionSummary>>> + Send + '_>> {
+            Box::pin(self.inner.list())
+        }
+
+        fn delete(
+            &self,
+            id: SessionId,
+        ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + '_>> {
+            Box::pin(self.inner.delete(id))
         }
     }
 
@@ -775,6 +968,146 @@ mod tests {
                 "tool_result",
                 "assistant"
             ]
+        );
+        match saved {
+            Some(v) => std::env::set_var("LOCALRIG_HOME", v),
+            None => std::env::remove_var("LOCALRIG_HOME"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_approval_returns_promptly_without_running_tool() {
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(EchoTool));
+        let gate = PermissionGate::from_config(&PermissionConfig::default());
+        let agent = AgentLoop::new(
+            FakeProvider::new(vec![vec![
+                StreamEvent::ToolCall(call("c1", "ping")),
+                StreamEvent::Done,
+            ]]),
+            tools,
+            gate,
+            SlowApprover,
+            LoopConfig {
+                model: "fake-model".to_string(),
+                ..Default::default()
+            },
+        );
+        let cancel = CancellationToken::new();
+        tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            }
+        });
+        let started = std::time::Instant::now();
+        let outcome = agent
+            .run(SessionId::new(), "ping", &RecordingSink::new(), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel waited for approver"
+        );
+        assert_eq!(outcome.turns, 1);
+    }
+
+    // ENV_LOCK must span the awaits so the temp home stays put.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn provider_error_is_recorded_in_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("LOCALRIG_HOME").ok();
+        std::env::set_var("LOCALRIG_HOME", dir.path());
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new().unwrap());
+        let id = store.create("fake-model").await.unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(EchoTool));
+        let agent = AgentLoop::new(
+            FailProvider,
+            tools,
+            PermissionGate::from_config(&PermissionConfig::default()),
+            FakeApprover::new(vec![]),
+            LoopConfig {
+                model: "fake-model".to_string(),
+                ..Default::default()
+            },
+        )
+        .with_session(store.clone());
+        let err = agent
+            .run(
+                id.clone(),
+                "hi",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("provider down"), "{err:?}");
+        let events = store.load(id).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Error { message } if message.contains("provider down"))),
+            "session events: {events:?}"
+        );
+        match saved {
+            Some(v) => std::env::set_var("LOCALRIG_HOME", v),
+            None => std::env::remove_var("LOCALRIG_HOME"),
+        }
+    }
+
+    // ENV_LOCK must span the awaits so the temp home stays put.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn failed_tool_result_append_is_repaired_with_synthetic_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("LOCALRIG_HOME").ok();
+        std::env::set_var("LOCALRIG_HOME", dir.path());
+        let flaky = Arc::new(FlakyStore {
+            inner: FileSessionStore::new().unwrap(),
+            failed_once: Mutex::new(false),
+        });
+        let id = flaky.create("fake-model").await.unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(EchoTool));
+        let agent = AgentLoop::new(
+            FakeProvider::new(vec![vec![
+                StreamEvent::ToolCall(call("c1", "ping")),
+                StreamEvent::Done,
+            ]]),
+            tools,
+            PermissionGate::from_config(&PermissionConfig {
+                allow: vec!["echo".to_string()],
+                deny: vec![],
+            }),
+            FakeApprover::new(vec![]),
+            LoopConfig {
+                model: "fake-model".to_string(),
+                ..Default::default()
+            },
+        )
+        .with_session(flaky.clone() as Arc<dyn SessionStore>);
+        let err = agent
+            .run(
+                id.clone(),
+                "ping",
+                &RecordingSink::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected failure"), "{err:?}");
+        let events = flaky.load(id).await.unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SessionEvent::ToolResult { call_id, .. } if call_id == "c1"
+            )),
+            "no synthetic ToolResult for c1: {events:?}"
         );
         match saved {
             Some(v) => std::env::set_var("LOCALRIG_HOME", v),

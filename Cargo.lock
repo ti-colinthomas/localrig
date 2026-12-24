@@ -939,6 +939,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "glob",
+ "libc",
  "portable-pty",
  "regex",
  "reqwest",

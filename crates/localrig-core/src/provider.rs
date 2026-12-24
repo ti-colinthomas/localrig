@@ -355,46 +355,58 @@ fn parse_block(block: &[u8], state: &mut SseState) {
 }
 
 fn handle_delta(delta: Delta, state: &mut SseState) {
-    if let Some(deltas) = delta.tool_calls.filter(|d| !d.is_empty()) {
-        // A call whose index stops appearing is complete.
-        let present: Vec<usize> = deltas.iter().map(|d| d.index).collect();
-        let finished: Vec<usize> = state
-            .tools
-            .keys()
-            .filter(|i| !present.contains(i))
-            .copied()
-            .collect();
-        for index in finished {
-            if let Some(builder) = state.tools.remove(&index) {
-                state
-                    .pending
-                    .push_back(Ok(StreamEvent::ToolCall(builder.build())));
-            }
-        }
-        for d in deltas {
-            let builder = state.tools.entry(d.index).or_default();
-            if let Some(id) = d.id {
-                if !id.is_empty() {
-                    builder.id = id;
+    // A delta may carry both text and tool-call fragments (some
+    // servers emit narration with the first call chunk). Emit the
+    // text first, then fold the fragments into the builders — never
+    // discard one because the other is present.
+    match delta.tool_calls.filter(|d| !d.is_empty()) {
+        Some(deltas) => {
+            if let Some(content) = delta.content {
+                if !content.is_empty() {
+                    state.pending.push_back(Ok(StreamEvent::TextDelta(content)));
                 }
             }
-            if let Some(function) = d.function {
-                if let Some(name) = function.name {
-                    if !name.is_empty() {
-                        builder.name = name;
+            // A call whose index stops appearing is complete.
+            let present: Vec<usize> = deltas.iter().map(|d| d.index).collect();
+            let finished: Vec<usize> = state
+                .tools
+                .keys()
+                .filter(|i| !present.contains(i))
+                .copied()
+                .collect();
+            for index in finished {
+                if let Some(builder) = state.tools.remove(&index) {
+                    state
+                        .pending
+                        .push_back(Ok(StreamEvent::ToolCall(builder.build())));
+                }
+            }
+            for d in deltas {
+                let builder = state.tools.entry(d.index).or_default();
+                if let Some(id) = d.id {
+                    if !id.is_empty() {
+                        builder.id = id;
                     }
                 }
-                if let Some(arguments) = function.arguments {
-                    builder.arguments.push_str(&arguments);
+                if let Some(function) = d.function {
+                    if let Some(name) = function.name {
+                        if !name.is_empty() {
+                            builder.name = name;
+                        }
+                    }
+                    if let Some(arguments) = function.arguments {
+                        builder.arguments.push_str(&arguments);
+                    }
                 }
             }
         }
-        return;
-    }
-    flush_tools(state);
-    if let Some(content) = delta.content {
-        if !content.is_empty() {
-            state.pending.push_back(Ok(StreamEvent::TextDelta(content)));
+        None => {
+            flush_tools(state);
+            if let Some(content) = delta.content {
+                if !content.is_empty() {
+                    state.pending.push_back(Ok(StreamEvent::TextDelta(content)));
+                }
+            }
         }
     }
 }
@@ -610,6 +622,33 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "read_file".to_string(),
                     arguments: json!({"path": "src/main.rs"}),
+                }),
+                StreamEvent::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_carrying_both_content_and_tool_calls_keeps_the_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Let me check…\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(server.uri(), None);
+        let events = collect(&provider, req("test-model")).await;
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("Let me check…".to_string()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call-1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "a.rs"}),
                 }),
                 StreamEvent::Done,
             ]

@@ -88,7 +88,26 @@ impl PtySession {
     }
 
     pub fn kill(&mut self) -> CoreResult<()> {
+        // portable-pty's child is a session leader (setsid), so its
+        // pid is its process-group id: kill the whole group, not
+        // just the shell, or grandchildren survive the terminal.
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.child.process_id() {
+                let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                if result == 0 {
+                    return Ok(());
+                }
+            }
+        }
         self.child.kill().map_err(|e| CoreError::Pty(e.to_string()))
+    }
+
+    /// Non-blocking exit check: `Some(status)` once the child has
+    /// exited. Lets callers stop polling instead of waiting for
+    /// the client to disconnect.
+    pub fn try_wait(&mut self) -> Option<portable_pty::ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     /// Non-blocking drain of one output chunk, if any is pending.
@@ -99,6 +118,21 @@ impl PtySession {
     /// Block until the child exits.
     pub fn wait(&mut self) -> CoreResult<portable_pty::ExitStatus> {
         self.child.wait().map_err(|e| CoreError::Pty(e.to_string()))
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Kill the process group so a dropped session (client
+        // disconnect, handler exit) never leaks the shell or its
+        // children, then reap the child: without `wait` it lingers
+        // as a zombie until some caller happens to reap it. SIGKILL
+        // is uncatchable, so this returns promptly. Fields drop
+        // right after this impl: closing the master end unblocks
+        // the reader thread, which then exits instead of parking
+        // forever.
+        let _ = self.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -125,6 +159,29 @@ mod tests {
         );
         session.resize(40, 100).unwrap();
         session.kill().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_session_kills_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = {
+            let session = PtySession::spawn("sleep", &["30"], dir.path(), 24, 80).unwrap();
+            let pid = session.child.process_id().unwrap();
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+            drop(session);
+            pid
+        };
+        // The child is a zombie at worst until reaped; poll briefly
+        // for it to disappear entirely.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("child {pid} still alive after PtySession drop");
     }
 
     #[test]
