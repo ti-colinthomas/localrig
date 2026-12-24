@@ -21,3 +21,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 echo "pre-commit: cargo test --workspace"
 cargo test --workspace
+
+# The frontend is embedded via rust-embed at compile time, so a fresh
+# dist/ does nothing until the release binary is rebuilt and the
+# running server is restarted (#32). Restart only if one is already
+# running; a failed restart warns without failing the commit.
+echo "pre-commit: restarting localrig server (if running)"
+if ! LOCALRIG_SKIP_FRONTEND_BUILD=1 LOCALRIG_RESTART_ONLY=1 scripts/restart-localrig.sh; then
+    echo "pre-commit: WARNING: server restart failed; :8787 may be stale" >&2
+fi
