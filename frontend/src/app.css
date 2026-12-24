@@ -1,23 +1,56 @@
+/* Catppuccin Mocha (dark). Light mode below switches to Latte. */
 :root {
-  --bg: #0b0c0d;
-  --panel: #131417;
-  --panel-2: #1b1d21;
-  --panel-3: #22252b;
-  --border: #26292f;
-  --border-strong: #34383f;
-  --text: #eceff1;
-  --muted: #9aa3ad;
-  --faint: #6b737d;
-  --accent: #d97757;
-  --accent-strong: #e8855f;
-  --accent-ink: #1a120c;
-  --success: #4cc38a;
-  --warning: #e8b341;
-  --error: #e5534b;
-  --code-bg: #0e1012;
+  color-scheme: dark;
+  --bg: #1e1e2e;
+  --panel: #181825;
+  --panel-2: #313244;
+  --panel-3: #45475a;
+  --border: #313244;
+  --border-strong: #585b70;
+  --text: #cdd6f4;
+  --muted: #bac2de;
+  --faint: #7f849c;
+  --accent: #cba6f7;
+  --accent-strong: #f5c2e7;
+  --accent-ink: #11111b;
+  --success: #a6e3a1;
+  --success-ink: #11111b;
+  --warning: #f9e2af;
+  --error: #f38ba8;
+  --code-bg: #11111b;
+  /* Semantic tints, derived from the accent colors so both
+     flavors stay consistent without duplicating hex values. */
+  --success-bg: color-mix(in srgb, var(--success) 16%, var(--bg));
+  --error-bg: color-mix(in srgb, var(--error) 16%, var(--bg));
+  --error-border: color-mix(in srgb, var(--error) 45%, var(--bg));
+  --warning-bg: color-mix(in srgb, var(--warning) 14%, var(--bg));
+  --warning-border: color-mix(in srgb, var(--warning) 40%, var(--bg));
   --radius: 12px;
   --font: ui-sans-system, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #eff1f5;
+    --panel: #e6e9ef;
+    --panel-2: #ccd0da;
+    --panel-3: #bcc0cc;
+    --border: #ccd0da;
+    --border-strong: #acb0be;
+    --text: #4c4f69;
+    --muted: #5b5f77;
+    --faint: #8c8fa1;
+    --accent: #8839ef;
+    --accent-strong: #ea76cb;
+    --accent-ink: #eff1f5;
+    --success: #40a02b;
+    --success-ink: #eff1f5;
+    --warning: #df8e1d;
+    --error: #d20f39;
+    --code-bg: #dce0e8;
+  }
 }
 
 * {
@@ -376,9 +409,9 @@ textarea {
 }
 
 .stop-btn {
-  background: #3a2320;
-  border-color: #6b3a2e;
-  color: var(--accent-strong);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error);
 }
 
 .ghost-btn.on {
@@ -395,10 +428,10 @@ textarea {
   gap: 1rem;
   margin: 0.75rem 1.25rem 0;
   padding: 0.6rem 0.9rem;
-  background: #2a1715;
-  border: 1px solid #5c2b26;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
   border-radius: var(--radius);
-  color: #f2b8b2;
+  color: var(--error);
 }
 
 .error button {
@@ -675,18 +708,18 @@ textarea {
 }
 
 .status-pill.done {
-  background: #14301f;
+  background: var(--success-bg);
   color: var(--success);
 }
 
 .status-pill.error,
 .status-pill.denied {
-  background: #331815;
+  background: var(--error-bg);
   color: var(--error);
 }
 
 .status-pill.awaiting {
-  background: #332a10;
+  background: var(--warning-bg);
   color: var(--warning);
 }
 
@@ -751,13 +784,13 @@ textarea {
 }
 
 .diff-line.add {
-  background: #14301f;
-  color: #b8e6c9;
+  background: var(--success-bg);
+  color: var(--success);
 }
 
 .diff-line.del {
-  background: #331815;
-  color: #f2b8b2;
+  background: var(--error-bg);
+  color: var(--error);
 }
 
 .diff-line.ctx {
@@ -766,8 +799,8 @@ textarea {
 
 .approval {
   padding: 0.7rem 0.8rem;
-  background: #2e260f;
-  border: 1px solid #6b5718;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
   border-radius: 8px;
 }
 
@@ -783,7 +816,7 @@ textarea {
 .approval-actions .allow {
   background: var(--success);
   border-color: var(--success);
-  color: #0b1f13;
+  color: var(--success-ink);
   font-weight: 600;
 }
 
@@ -848,7 +881,7 @@ textarea {
 .terminal {
   width: min(760px, calc(100% - 2.5rem));
   margin: 0 0 1rem auto;
-  background: #08090a;
+  background: var(--code-bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   overflow: hidden;
